@@ -5,7 +5,7 @@ export const en = {
 
   // Hero
   welcome: 'WELCOME',
-  heroDescription: 'Pick your dishes, set the guest count, and send your inquiry on WhatsApp.',
+  heroDescription: 'Traditional South Indian vegetarian catering services in Kanchipuram for weddings, birthday parties, and family functions. Pick your dishes, customize Banana Leaf Meals, set the guest count, and send your catering inquiry on WhatsApp.',
 
   // Admin button
   admin: 'Admin',

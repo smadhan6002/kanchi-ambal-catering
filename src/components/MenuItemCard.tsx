@@ -10,9 +10,10 @@ import { isNormalMeals, NORMAL_MEALS_DEFAULT_ITEMS } from '../data/normalMeals';
 
 interface MenuItemCardProps {
   item: MenuItem;
+  categoryLabel?: string;
 }
 
-export const MenuItemCard: React.FC<MenuItemCardProps> = ({ item }) => {
+export const MenuItemCard: React.FC<MenuItemCardProps> = ({ item, categoryLabel }) => {
   const { cartItems, addItem } = useCart();
   const { dishName, t, lang } = useLanguage();
   const isTa = lang === 'ta';
@@ -46,6 +47,11 @@ export const MenuItemCard: React.FC<MenuItemCardProps> = ({ item }) => {
   };
 
   const displayName = dishName(item.id, item.name);
+  const imageAlt = categoryLabel
+    ? isTa
+      ? `${displayName} - ${categoryLabel} கேட்டரிங் உணவு`
+      : `${displayName} - ${categoryLabel} dish`
+    : displayName;
 
   return (
     <>
@@ -70,7 +76,7 @@ export const MenuItemCard: React.FC<MenuItemCardProps> = ({ item }) => {
         <div className="relative w-full aspect-[4/3] bg-slate-100 overflow-hidden">
           <img
             src={item.image}
-            alt={displayName}
+            alt={imageAlt}
             className="absolute inset-0 w-full h-full object-cover transition-transform duration-300 group-hover:scale-105"
             loading="lazy"
           />
@@ -90,9 +96,9 @@ export const MenuItemCard: React.FC<MenuItemCardProps> = ({ item }) => {
 
         {/* Dish Card Content */}
         <div className="p-3 sm:p-4 flex flex-col justify-between flex-1 gap-2.5">
-          <h3 className="font-bold text-slate-900 text-xs sm:text-sm line-clamp-2 leading-snug min-h-[2rem] sm:min-h-[2.5rem]">
+          <h4 className="font-bold text-slate-900 text-xs sm:text-sm line-clamp-2 leading-snug min-h-[2rem] sm:min-h-[2.5rem]">
             {displayName}
-          </h3>
+          </h4>
 
           {isBananaLeaf ? (
             <button

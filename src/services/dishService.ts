@@ -117,13 +117,10 @@ export const dishService = {
     if (!isSupabaseConfigured) return;
 
     try {
-      // 1. Fetch categories (and auto-seed if empty in Supabase)
-      const { data: catData, error: catErr } = await supabase.from('categories').select('*');
+      // 1. Fetch categories (read-only for public visitors)
+      const { error: catErr } = await supabase.from('categories').select('id');
       if (catErr) {
         console.warn('Failed to fetch categories:', catErr.message);
-      } else if (!catData || catData.length === 0) {
-        console.log('Seeding default categories to Supabase...');
-        await supabase.from('categories').upsert(DEFAULT_CATEGORIES_TO_SEED, { onConflict: 'id' });
       }
 
       // 2. Fetch dishes from Supabase
@@ -167,6 +164,9 @@ export const dishService = {
 
         localStorage.setItem(DISHES_KEY, JSON.stringify(Array.from(localMap.values())));
         localStorage.setItem(DISH_OVERRIDES_KEY, JSON.stringify(overrides));
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('kanchi:dishes-updated'));
+        }
       }
     } catch (err) {
       console.warn('Dish sync error:', err);

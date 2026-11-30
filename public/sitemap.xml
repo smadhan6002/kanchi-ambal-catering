@@ -6,32 +6,8 @@
     <lastmod>2026-11-30</lastmod>
     <changefreq>weekly</changefreq>
     <priority>1.0</priority>
-    <xhtml:link rel="alternate" hreflang="en" href="https://kanchi-ambal-catering-last-update.vercel.app/" />
-    <xhtml:link rel="alternate" hreflang="ta" href="https://kanchi-ambal-catering-last-update.vercel.app/" />
+    <xhtml:link rel="alternate" hreflang="en-IN" href="https://kanchi-ambal-catering-last-update.vercel.app/" />
+    <xhtml:link rel="alternate" hreflang="ta-IN" href="https://kanchi-ambal-catering-last-update.vercel.app/" />
     <xhtml:link rel="alternate" hreflang="x-default" href="https://kanchi-ambal-catering-last-update.vercel.app/" />
-  </url>
-  <url>
-    <loc>https://kanchi-ambal-catering-last-update.vercel.app/#menu</loc>
-    <lastmod>2026-11-30</lastmod>
-    <changefreq>weekly</changefreq>
-    <priority>0.9</priority>
-  </url>
-  <url>
-    <loc>https://kanchi-ambal-catering-last-update.vercel.app/#rentals</loc>
-    <lastmod>2026-11-30</lastmod>
-    <changefreq>monthly</changefreq>
-    <priority>0.8</priority>
-  </url>
-  <url>
-    <loc>https://kanchi-ambal-catering-last-update.vercel.app/#about</loc>
-    <lastmod>2026-11-30</lastmod>
-    <changefreq>monthly</changefreq>
-    <priority>0.7</priority>
-  </url>
-  <url>
-    <loc>https://kanchi-ambal-catering-last-update.vercel.app/#contact</loc>
-    <lastmod>2026-11-30</lastmod>
-    <changefreq>monthly</changefreq>
-    <priority>0.8</priority>
   </url>
 </urlset>

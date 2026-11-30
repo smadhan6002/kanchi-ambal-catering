@@ -1,4 +1,4 @@
-import { createContext, useContext, useState, useCallback, type ReactNode } from 'react';
+import { createContext, useContext, useState, useCallback, useEffect, type ReactNode } from 'react';
 import { en, type Translations } from '../locales/en';
 import { ta } from '../locales/ta';
 import { dishService } from '../services/dishService';
@@ -32,13 +32,12 @@ export function LanguageProvider({ children }: { children: ReactNode }) {
   const setLang = useCallback((l: Language) => {
     setLangState(l);
     localStorage.setItem(LANG_KEY, l);
-    document.documentElement.lang = l;
+    document.documentElement.lang = l === 'ta' ? 'ta-IN' : 'en-IN';
   }, []);
 
-  // Set initial lang attribute
-  if (typeof document !== 'undefined') {
-    document.documentElement.lang = lang;
-  }
+  useEffect(() => {
+    document.documentElement.lang = lang === 'ta' ? 'ta-IN' : 'en-IN';
+  }, [lang]);
 
   const t = locales[lang];
   const businessName = getBusinessName(lang);

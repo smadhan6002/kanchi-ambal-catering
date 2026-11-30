@@ -7,6 +7,7 @@ import { LanguageProvider, useLanguage, type Language } from './context/Language
 import { Hero } from './components/Hero';
 import { CategoryNav } from './components/CategoryNav';
 import { MenuSection } from './components/MenuSection';
+import { CateringInfoSections } from './components/CateringInfoSections';
 import { CartActionBar } from './components/CartActionBar';
 import { CartDrawer } from './components/CartDrawer';
 import { RiceSuggestionModal } from './components/RiceSuggestionModal';
@@ -68,7 +69,7 @@ function LanguageSwitcher() {
         <div
           role="listbox"
           aria-label="Select language"
-          className="absolute top-full right-0 mt-2 z-50 bg-white rounded-xl shadow-xl border border-slate-200 overflow-hidden min-w-[130px]"
+          className="absolute right-0 mt-1.5 w-32 bg-white rounded-xl shadow-lg border border-slate-200 py-1 z-50"
         >
           {options.map((opt) => (
             <button
@@ -79,7 +80,7 @@ function LanguageSwitcher() {
                 setLang(opt.value);
                 setOpen(false);
               }}
-              className={`w-full flex items-center justify-between gap-3 px-4 py-2.5 text-xs sm:text-sm transition-colors cursor-pointer ${
+              className={`w-full text-left px-3 py-2 text-xs sm:text-sm flex items-center justify-between transition-colors cursor-pointer ${
                 lang === opt.value
                   ? 'bg-orange-50 text-primary font-bold'
                   : 'text-slate-700 hover:bg-slate-50'
@@ -112,11 +113,12 @@ function AdminLoginButton() {
 
 function MainApp() {
   const { lang, businessName } = useLanguage();
+  const isTa = lang === 'ta';
   const [activeCategory, setActiveCategory] = React.useState(categories[0].id);
 
   React.useEffect(() => {
-    updatePageSEO('/', lang === 'ta');
-  }, [lang]);
+    updatePageSEO('/', isTa);
+  }, [isTa]);
 
   React.useEffect(() => {
     const observer = new IntersectionObserver(
@@ -151,7 +153,7 @@ function MainApp() {
           >
             <img
               src={logoImg}
-              alt={`${businessName} Logo`}
+              alt={isTa ? `${businessName} சின்னம்` : `${businessName} Logo`}
               className="h-9 w-9 sm:h-11 sm:w-11 md:h-12 md:w-12 object-contain rounded-full border border-slate-200 bg-white p-0.5 shadow-2xs transition-transform group-hover:scale-105 duration-200 flex-shrink-0"
             />
             <div className="min-w-0">
@@ -159,10 +161,34 @@ function MainApp() {
                 {businessName}
               </span>
               <span className="hidden sm:block text-[10px] md:text-xs font-medium text-slate-500 -mt-0.5 truncate">
-                {lang === 'ta' ? 'பாரம்பரிய கேட்டரிங் சேவைகள்' : 'Authentic Traditional Feast Catering'}
+                {isTa
+                  ? 'பாரம்பரிய சைவ கேட்டரிங் • காஞ்சிபுரம்'
+                  : 'Traditional Vegetarian Catering • Kanchipuram'}
               </span>
             </div>
           </a>
+
+          {/* Primary Navigation Links (Desktop) */}
+          <nav
+            aria-label={isTa ? 'முதன்மை வழிசெலுத்தல்' : 'Primary navigation'}
+            className="hidden lg:flex items-center gap-5 text-sm font-semibold text-slate-700"
+          >
+            <a href="#food-menu" className="hover:text-primary transition-colors">
+              {isTa ? 'உணவு மெனு' : 'Food Menu'}
+            </a>
+            <a href="#services" className="hover:text-primary transition-colors">
+              {isTa ? 'சேவைகள்' : 'Services'}
+            </a>
+            <a href="#about" className="hover:text-primary transition-colors">
+              {isTa ? 'எங்களைப் பற்றி' : 'About'}
+            </a>
+            <a href="#faq" className="hover:text-primary transition-colors">
+              {isTa ? 'கேள்விகள்' : 'FAQ'}
+            </a>
+            <a href="#contact" className="hover:text-primary transition-colors">
+              {isTa ? 'தொடர்பு' : 'Contact'}
+            </a>
+          </nav>
 
           {/* Controls: Language & Admin */}
           <div className="flex items-center gap-1.5 sm:gap-2.5 flex-shrink-0">
@@ -178,12 +204,36 @@ function MainApp() {
       {/* Sticky Category Navigation */}
       <CategoryNav categories={categories} activeCategory={activeCategory} />
 
-      {/* Menu Section Grid */}
-      <main className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8">
-        <FoodImageDisclaimer />
-        {categories.map((category) => (
-          <MenuSection key={category.id} category={category} />
-        ))}
+      {/* Main Content */}
+      <main>
+        {/* Food Menu Section */}
+        <section
+          id="food-menu"
+          aria-labelledby="food-menu-heading"
+          className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 pt-6 sm:pt-8 scroll-mt-28"
+        >
+          <div className="mb-4 sm:mb-6">
+            <h2 id="food-menu-heading" className="text-2xl sm:text-3xl font-bold text-slate-900 tracking-tight">
+              {isTa
+                ? 'பாரம்பரிய தென்னிந்திய சைவ உணவு மெனு'
+                : 'Traditional South Indian Food Menu'}
+            </h2>
+            <p className="text-xs sm:text-sm md:text-base text-slate-600 mt-1.5 max-w-3xl leading-relaxed">
+              {isTa
+                ? 'காஞ்சிபுரத்தில் திருமணம், பிறந்தநாள் மற்றும் குடும்ப விழாக்களுக்கான சைவ உணவுகளைத் தேர்ந்தெடுக்கவும். வாழை இலை சாப்பாட்டைத் தனிப்பயனாக்கலாம் அல்லது சாதாரண சாப்பாட்டைச் சேர்க்கலாம்.'
+                : 'Browse our pure vegetarian catering dishes for weddings, birthday parties, and family functions in Kanchipuram. Customize Banana Leaf Meals or add Normal Meals and side dishes to your enquiry.'}
+            </p>
+          </div>
+
+          <FoodImageDisclaimer />
+
+          {categories.map((category) => (
+            <MenuSection key={category.id} category={category} />
+          ))}
+        </section>
+
+        {/* Catering Services, About, FAQ & Contact Sections */}
+        <CateringInfoSections />
       </main>
 
       {/* Footer */}

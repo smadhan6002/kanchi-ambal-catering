@@ -2,7 +2,7 @@
  * messageService — Handles customer website inquiries & messages
  * Synchronized with Supabase `customer_messages` table and local fallback.
  */
-import { supabase, isSupabaseConfigured } from '../lib/supabase';
+import { supabase, isSupabaseConfigured, hasAuthenticatedSession } from '../lib/supabase';
 
 export function generateUUID(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -36,7 +36,7 @@ export const messageService = {
    * Synchronize messages from Supabase
    */
   async syncFromSupabase(): Promise<CustomerMessage[]> {
-    if (!isSupabaseConfigured) return this.getAll();
+    if (!(await hasAuthenticatedSession())) return this.getAll();
 
     try {
       const { data, error } = await supabase

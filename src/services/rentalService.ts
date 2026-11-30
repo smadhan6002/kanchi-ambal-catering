@@ -10,7 +10,7 @@ import type {
   RentalDocItem,
   RentalStatus,
 } from '../types/rental';
-import { supabase, isSupabaseConfigured } from '../lib/supabase';
+import { supabase, isSupabaseConfigured, hasAuthenticatedSession } from '../lib/supabase';
 
 const RENTAL_ITEMS_KEY = 'annapoorna_rental_items';
 const RENTAL_CATEGORIES_KEY = 'annapoorna_rental_categories';
@@ -611,7 +611,7 @@ export const rentalService = {
    * Synchronizes rental categories, items, metadata, and transactions from Supabase
    */
   async syncFromSupabase(): Promise<void> {
-    if (!isSupabaseConfigured) return;
+    if (!(await hasAuthenticatedSession())) return;
 
     try {
       // 1. Items & Settings metadata/categories

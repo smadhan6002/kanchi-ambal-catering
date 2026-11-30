@@ -1,6 +1,5 @@
 import React, { useState } from 'react';
 import { useLanguage } from '../context/LanguageContext';
-import heroImg from '../assets/Home section.jpg';
 import { Download, Utensils, ArrowDown } from 'lucide-react';
 
 export const Hero: React.FC = () => {
@@ -25,18 +24,22 @@ export const Hero: React.FC = () => {
       aria-label={isTa ? 'முகப்பு அறிமுகம்' : 'Hero Introduction'}
       className="relative w-full min-h-[360px] sm:min-h-[420px] md:min-h-[480px] flex items-center justify-center overflow-hidden border-b border-orange-100"
     >
-      {/* Background Image: sharp, vibrant, no blur */}
-      <div
-        className="absolute inset-0 z-0 bg-cover bg-center bg-no-repeat"
-        role="img"
-        aria-label={
+      {/* Primary Hero Image: eager + high priority for optimal LCP */}
+      <img
+        src="/hero-banner.webp"
+        srcSet="/hero-banner-mobile.webp 768w, /hero-banner.webp 1280w"
+        sizes="100vw"
+        alt={
           isTa
             ? 'காஞ்சி அம்பாள் கேட்டரிங் - காஞ்சிபுரத்தில் பாரம்பரிய தென்னிந்திய வாழை இலை விருந்து'
             : 'Kanchi Ambal Catering - Traditional South Indian banana leaf catering spread in Kanchipuram'
         }
-        style={{
-          backgroundImage: `url(${heroImg})`,
-        }}
+        width={1280}
+        height={721}
+        fetchPriority="high"
+        loading="eager"
+        decoding="sync"
+        className="absolute inset-0 z-0 w-full h-full object-cover object-center"
       />
 
       {/* Gentle overlay to preserve vibrant food colors while blending at bottom */}

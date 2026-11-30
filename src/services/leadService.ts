@@ -1,5 +1,5 @@
 import type { CustomerLead, DiscussionEntry, LeadStatus } from '../types/lead';
-import { supabase, isSupabaseConfigured } from '../lib/supabase';
+import { supabase, isSupabaseConfigured, hasAuthenticatedSession } from '../lib/supabase';
 
 const LEADS_STORAGE_KEY = 'catering_customer_leads';
 
@@ -53,7 +53,7 @@ export const leadService = {
    * Sync leads and discussion history from Supabase
    */
   async syncFromSupabase(): Promise<CustomerLead[]> {
-    if (!isSupabaseConfigured) return this.getAll();
+    if (!(await hasAuthenticatedSession())) return this.getAll();
 
     try {
       const { data: leadRows, error: leadErr } = await supabase

@@ -1,6 +1,6 @@
 import type { Customer, Order } from '../types/admin';
 import { orderService } from './orderService';
-import { supabase, isSupabaseConfigured } from '../lib/supabase';
+import { supabase, isSupabaseConfigured, hasAuthenticatedSession } from '../lib/supabase';
 
 const CUSTOMERS_KEY = 'annapoorna_customers';
 const CUSTOMER_COUNTER_KEY = 'annapoorna_customer_counter';
@@ -86,7 +86,7 @@ export const customerService = {
    * Synchronize all customers from Supabase into local cache
    */
   async syncFromSupabase(): Promise<Customer[]> {
-    if (!isSupabaseConfigured) return this.getAll();
+    if (!(await hasAuthenticatedSession())) return this.getAll();
 
     try {
       const { data, error } = await supabase

@@ -3,7 +3,7 @@
  * Keeps orders, items, food quantities, and split payment history synchronized permanently.
  */
 import type { Order, OrderPayment, OrderStatus, PaymentStatus } from '../types/admin';
-import { supabase, isSupabaseConfigured } from '../lib/supabase';
+import { supabase, isSupabaseConfigured, hasAuthenticatedSession } from '../lib/supabase';
 
 const ORDERS_KEY = 'annapoorna_orders';
 const ORDER_COUNTER_KEY = 'annapoorna_order_counter';
@@ -261,7 +261,7 @@ export const orderService = {
    * Synchronizes orders and items directly from Supabase
    */
   async syncFromSupabase(): Promise<Order[]> {
-    if (!isSupabaseConfigured) return this.getAll();
+    if (!(await hasAuthenticatedSession())) return this.getAll();
 
     try {
       const { data: orderRows, error: ordErr } = await supabase

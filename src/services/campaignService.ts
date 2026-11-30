@@ -1,6 +1,6 @@
 import type { Campaign, CampaignType, CampaignStatus } from '../types/admin';
 import { siteConfig, getBusinessName } from '../config/site';
-import { supabase, isSupabaseConfigured } from '../lib/supabase';
+import { supabase, isSupabaseConfigured, hasAuthenticatedSession } from '../lib/supabase';
 
 const CAMPAIGNS_KEY = 'annapoorna_campaigns';
 const CAMPAIGN_COUNTER_KEY = 'annapoorna_campaign_counter';
@@ -115,7 +115,7 @@ export const campaignService = {
    * Synchronize campaigns from Supabase
    */
   async syncFromSupabase(): Promise<void> {
-    if (!isSupabaseConfigured) return;
+    if (!(await hasAuthenticatedSession())) return;
 
     try {
       const { data, error } = await supabase.from('campaigns').select('*');

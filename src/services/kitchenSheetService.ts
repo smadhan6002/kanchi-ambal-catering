@@ -5,7 +5,7 @@ import type { Order, KitchenOrderSheet, KitchenSheetItem, KitchenPrepStatus } fr
 import { orderService } from './orderService';
 import { getDishUnitConfig } from '../data/units';
 import { ta } from '../locales/ta';
-import { supabase, isSupabaseConfigured } from '../lib/supabase';
+import { supabase, isSupabaseConfigured, hasAuthenticatedSession } from '../lib/supabase';
 import { isNormalMeals } from '../data/normalMeals';
 
 const KITCHEN_SHEETS_KEY = 'annapoorna_kitchen_sheets';
@@ -59,7 +59,7 @@ export const kitchenSheetService = {
    * Synchronize kitchen sheets from Supabase
    */
   async syncFromSupabase(): Promise<void> {
-    if (!isSupabaseConfigured) return;
+    if (!(await hasAuthenticatedSession())) return;
 
     try {
       const { data, error } = await supabase.from('kitchen_sheets').select('*');

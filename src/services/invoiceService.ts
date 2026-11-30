@@ -2,7 +2,7 @@
  * invoiceService — Invoice persistence with Supabase & local storage
  */
 import type { Invoice } from '../types/admin';
-import { supabase, isSupabaseConfigured } from '../lib/supabase';
+import { supabase, isSupabaseConfigured, hasAuthenticatedSession } from '../lib/supabase';
 import { orderService } from './orderService';
 
 const INVOICES_KEY = 'annapoorna_invoices';
@@ -34,7 +34,7 @@ export const invoiceService = {
    * Synchronize invoices from Supabase
    */
   async syncFromSupabase(): Promise<void> {
-    if (!isSupabaseConfigured) return;
+    if (!(await hasAuthenticatedSession())) return;
 
     try {
       const { data, error } = await supabase

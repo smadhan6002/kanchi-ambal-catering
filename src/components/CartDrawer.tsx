@@ -1,13 +1,18 @@
-import React, { useState } from 'react';
+import React, { useState, lazy, Suspense } from 'react';
 import { X, Check, Edit3, Utensils, ChevronDown, ChevronUp } from 'lucide-react';
 import { useCart, type CartItem } from '../context/CartContext';
 import { useLanguage } from '../context/LanguageContext';
 import { GuestCountSelector } from './GuestCountSelector';
 import { FoodQuantitySelector } from './FoodQuantitySelector';
-import { InquiryFormModal } from './InquiryFormModal';
-import { BananaLeafCustomizerModal } from './BananaLeafCustomizerModal';
 import type { CustomizedMealSelection } from '../types/bananaLeaf';
 import { isNormalMeals, NORMAL_MEALS_DEFAULT_ITEMS } from '../data/normalMeals';
+
+const InquiryFormModal = lazy(() =>
+  import('./InquiryFormModal').then((m) => ({ default: m.InquiryFormModal }))
+);
+const BananaLeafCustomizerModal = lazy(() =>
+  import('./BananaLeafCustomizerModal').then((m) => ({ default: m.BananaLeafCustomizerModal }))
+);
 
 export const CartDrawer: React.FC = () => {
   const [isModalOpen, setIsModalOpen] = useState(false);
@@ -293,16 +298,22 @@ export const CartDrawer: React.FC = () => {
           </div>
         </div>
       </div>
-      <InquiryFormModal isOpen={isModalOpen} onClose={() => setIsModalOpen(false)} />
+      {isModalOpen && (
+        <Suspense fallback={null}>
+          <InquiryFormModal isOpen={isModalOpen} onClose={() => setIsModalOpen(false)} />
+        </Suspense>
+      )}
 
       {/* Edit Banana Leaf Customizer Modal */}
       {editingCustomItem && (
-        <BananaLeafCustomizerModal
-          isOpen={!!editingCustomItem}
-          initialSelection={editingCustomItem.customization}
-          onClose={() => setEditingCustomItem(null)}
-          onConfirm={handleConfirmEditCustomization}
-        />
+        <Suspense fallback={null}>
+          <BananaLeafCustomizerModal
+            isOpen={!!editingCustomItem}
+            initialSelection={editingCustomItem.customization}
+            onClose={() => setEditingCustomItem(null)}
+            onConfirm={handleConfirmEditCustomization}
+          />
+        </Suspense>
       )}
     </>
   );

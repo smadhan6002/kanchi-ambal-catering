@@ -132,8 +132,11 @@ export const RiceSuggestionModal: React.FC = () => {
                     <img
                       src={item.image}
                       alt={displayName}
+                      width={48}
+                      height={48}
                       className="w-12 h-12 rounded-lg object-cover flex-shrink-0 border border-slate-200"
                       loading="lazy"
+                      decoding="async"
                     />
                     <div className="min-w-0">
                       <p className="text-sm font-semibold text-slate-900 truncate">{displayName}</p>

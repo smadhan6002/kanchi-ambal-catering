@@ -2,19 +2,24 @@ import React, { useState, useRef, useEffect, lazy, Suspense } from 'react';
 import { BrowserRouter, Routes, Route, useNavigate } from 'react-router-dom';
 import { User, ChevronDown, Check } from 'lucide-react';
 import { categories } from './data/menu';
-import { CartProvider } from './context/CartContext';
+import { CartProvider, useCart } from './context/CartContext';
 import { LanguageProvider, useLanguage, type Language } from './context/LanguageContext';
 import { Hero } from './components/Hero';
 import { CategoryNav } from './components/CategoryNav';
 import { MenuSection } from './components/MenuSection';
 import { CateringInfoSections } from './components/CateringInfoSections';
 import { CartActionBar } from './components/CartActionBar';
-import { CartDrawer } from './components/CartDrawer';
-import { RiceSuggestionModal } from './components/RiceSuggestionModal';
 import { Footer } from './components/Footer';
 import { FoodImageDisclaimer } from './components/FoodImageDisclaimer';
 import { updatePageSEO } from './utils/seo';
-import logoImg from './assets/LOGO.png';
+import logoImg from './assets/logo-thumb.webp';
+
+const CartDrawer = lazy(() =>
+  import('./components/CartDrawer').then((m) => ({ default: m.CartDrawer }))
+);
+const RiceSuggestionModal = lazy(() =>
+  import('./components/RiceSuggestionModal').then((m) => ({ default: m.RiceSuggestionModal }))
+);
 
 const AdminPage = lazy(() =>
   import('./components/admin/AdminPage').then((m) => ({ default: m.AdminPage }))
@@ -113,6 +118,7 @@ function AdminLoginButton() {
 
 function MainApp() {
   const { lang, businessName } = useLanguage();
+  const { isCartDrawerOpen, isRiceSuggestionOpen } = useCart();
   const isTa = lang === 'ta';
   const [activeCategory, setActiveCategory] = React.useState(categories[0].id);
 
@@ -154,6 +160,9 @@ function MainApp() {
             <img
               src={logoImg}
               alt={isTa ? `${businessName} சின்னம்` : `${businessName} Logo`}
+              width={48}
+              height={48}
+              decoding="async"
               className="h-9 w-9 sm:h-11 sm:w-11 md:h-12 md:w-12 object-contain rounded-full border border-slate-200 bg-white p-0.5 shadow-2xs transition-transform group-hover:scale-105 duration-200 flex-shrink-0"
             />
             <div className="min-w-0">
@@ -239,10 +248,18 @@ function MainApp() {
       {/* Footer */}
       <Footer />
 
-      {/* Cart & Drawer */}
+      {/* Cart & Drawer (modals lazy-loaded on interaction) */}
       <CartActionBar />
-      <CartDrawer />
-      <RiceSuggestionModal />
+      {isCartDrawerOpen && (
+        <Suspense fallback={null}>
+          <CartDrawer />
+        </Suspense>
+      )}
+      {isRiceSuggestionOpen && (
+        <Suspense fallback={null}>
+          <RiceSuggestionModal />
+        </Suspense>
+      )}
     </div>
   );
 }

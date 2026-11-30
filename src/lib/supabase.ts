@@ -101,6 +101,21 @@ export const supabase: SupabaseClient = createClient(
 );
 
 /**
+ * Checks whether an authenticated Supabase user session exists before syncing admin-protected tables.
+ */
+export async function hasAuthenticatedSession(): Promise<boolean> {
+  if (!isSupabaseConfigured) return false;
+  try {
+    const {
+      data: { session },
+    } = await supabase.auth.getSession();
+    return Boolean(session?.user);
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Verifies live connection to Supabase REST API
  */
 export async function testSupabaseConnection(): Promise<{

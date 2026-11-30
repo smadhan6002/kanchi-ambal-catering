@@ -9,7 +9,7 @@ import type {
   InventoryDocument,
   InventoryDocumentItem,
 } from '../types/inventory';
-import { supabase, isSupabaseConfigured } from '../lib/supabase';
+import { supabase, isSupabaseConfigured, hasAuthenticatedSession } from '../lib/supabase';
 
 const INVENTORY_ITEMS_KEY = 'kanchi_inventory_items';
 const INVENTORY_CATEGORIES_KEY = 'kanchi_inventory_categories';
@@ -412,7 +412,7 @@ export const inventoryService = {
    * Synchronizes items, categories, metadata, and purchase documents from Supabase
    */
   async syncFromSupabase(): Promise<void> {
-    if (!isSupabaseConfigured) return;
+    if (!(await hasAuthenticatedSession())) return;
 
     try {
       const [{ data: itemData, error: itemErr }, { data: settingsRows }] = await Promise.all([

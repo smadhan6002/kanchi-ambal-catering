@@ -1,12 +1,19 @@
-import React, { useState } from 'react';
+import React, { useState, lazy, Suspense } from 'react';
 import type { MenuItem } from '../data/menu';
 import { useCart } from '../context/CartContext';
 import { useLanguage } from '../context/LanguageContext';
 import { Check, Plus, Sparkles, Utensils } from 'lucide-react';
-import { bananaLeafService } from '../services/bananaLeafService';
-import { BananaLeafCustomizerModal } from './BananaLeafCustomizerModal';
 import type { CustomizedMealSelection } from '../types/bananaLeaf';
 import { isNormalMeals, NORMAL_MEALS_DEFAULT_ITEMS } from '../data/normalMeals';
+
+const BananaLeafCustomizerModal = lazy(() =>
+  import('./BananaLeafCustomizerModal').then((m) => ({ default: m.BananaLeafCustomizerModal }))
+);
+
+function isBananaLeafDish(dishIdOrName: string): boolean {
+  const clean = (dishIdOrName || '').trim().toLowerCase();
+  return clean === 'ms1' || clean === 'banana leaf meals' || clean === 'பனானா லீஃப் மீல்ஸ்';
+}
 
 interface MenuItemCardProps {
   item: MenuItem;
@@ -21,7 +28,7 @@ export const MenuItemCard: React.FC<MenuItemCardProps> = ({ item, categoryLabel 
   const [isCustomizerOpen, setIsCustomizerOpen] = useState(false);
   const [showNormalToast, setShowNormalToast] = useState(false);
 
-  const isBananaLeaf = bananaLeafService.isBananaLeafMeals(item.id);
+  const isBananaLeaf = isBananaLeafDish(item.id) || isBananaLeafDish(item.name);
   const isNormal = isNormalMeals(item.id) || isNormalMeals(item.name);
   const itemsInCart = cartItems.filter((i) => (i.cartItemId || i.id) === item.id || i.id === item.id);
   const isAdded = itemsInCart.length > 0;
@@ -77,8 +84,11 @@ export const MenuItemCard: React.FC<MenuItemCardProps> = ({ item, categoryLabel 
           <img
             src={item.image}
             alt={imageAlt}
+            width={400}
+            height={300}
             className="absolute inset-0 w-full h-full object-cover transition-transform duration-300 group-hover:scale-105"
             loading="lazy"
+            decoding="async"
           />
           {isBananaLeaf && (
             <span className="absolute top-2 left-2 z-10 inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-700/90 text-white backdrop-blur-xs shadow-xs">
@@ -163,13 +173,15 @@ export const MenuItemCard: React.FC<MenuItemCardProps> = ({ item, categoryLabel 
         </div>
       </div>
 
-      {/* Interactive Banana Leaf Meals Customizer Modal */}
-      {isBananaLeaf && (
-        <BananaLeafCustomizerModal
-          isOpen={isCustomizerOpen}
-          onClose={() => setIsCustomizerOpen(false)}
-          onConfirm={handleCustomizationConfirm}
-        />
+      {/* Interactive Banana Leaf Meals Customizer Modal (lazy-loaded on open) */}
+      {isBananaLeaf && isCustomizerOpen && (
+        <Suspense fallback={null}>
+          <BananaLeafCustomizerModal
+            isOpen={isCustomizerOpen}
+            onClose={() => setIsCustomizerOpen(false)}
+            onConfirm={handleCustomizationConfirm}
+          />
+        </Suspense>
       )}
     </>
   );

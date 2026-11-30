@@ -2,7 +2,7 @@ import React from 'react';
 import { useLanguage } from '../context/LanguageContext';
 import { MapPin, Phone, ChefHat, ExternalLink } from 'lucide-react';
 import { siteConfig } from '../config/site';
-import logoImg from '../assets/LOGO.png';
+import logoImg from '../assets/logo-thumb.webp';
 
 const GOOGLE_MAPS_URL =
   'https://www.google.com/maps/search/?api=1&query=No.+25+Mandapam+Street+Kanchipuram+Tamil+Nadu+631501+India';
@@ -21,6 +21,9 @@ export const Footer: React.FC = () => {
               <img
                 src={logoImg}
                 alt={isTa ? `${businessName} சின்னம்` : `${businessName} Logo`}
+                width={48}
+                height={48}
+                decoding="async"
                 className="w-12 h-12 rounded-full bg-white p-0.5 border border-orange-500/40 shadow-md object-contain"
               />
               <div>

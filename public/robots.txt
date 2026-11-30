@@ -4,5 +4,5 @@ Disallow: /admin
 Disallow: /admin/
 
 # Host & Sitemap
-Sitemap: https://kanchi-ambal-catering.vercel.app/sitemap.xml
-Host: https://kanchi-ambal-catering.vercel.app
+Sitemap: https://kanchi-ambal-catering-last-update.vercel.app/sitemap.xml
+Host: https://kanchi-ambal-catering-last-update.vercel.app

@@ -5,7 +5,7 @@
  */
 
 export const SEO_CONFIG = {
-  canonicalBase: 'https://kanchi-ambal-catering.vercel.app',
+  canonicalBase: 'https://kanchi-ambal-catering-last-update.vercel.app',
   businessNameEn: 'Kanchi Ambal Catering',
   businessNameTa: 'காஞ்சி அம்பாள் கேட்டரிங்',
   phone: '+91 7200015790',
@@ -14,7 +14,7 @@ export const SEO_CONFIG = {
     latitude: '12.8342',
     longitude: '79.7036',
   },
-  defaultImage: 'https://kanchi-ambal-catering.vercel.app/favicon.ico',
+  defaultImage: 'https://kanchi-ambal-catering-last-update.vercel.app/apple-touch-icon.png',
   keywordsEn: [
     'Kanchi Ambal Catering',
     'Catering services in Kanchipuram',
@@ -80,11 +80,14 @@ export function updatePageSEO(path: string, isTa: boolean = false) {
 
   const title = isTa
     ? 'காஞ்சி அம்பாள் கேட்டரிங் | காஞ்சிபுரத்தில் சிறந்த சைவ & திருமண கேட்டரிங் சர்வீஸ்'
-    : 'Kanchi Ambal Catering | Authentic Vegetarian & Wedding Catering in Kanchipuram';
+    : 'Kanchi Ambal Catering | Traditional Catering Services in Kanchipuram';
 
   const description = isTa
-    ? 'காஞ்சி அம்பாள் கேட்டரிங் - காஞ்சிபுரத்தில் பாரம்பரிய சைவ கேட்டரிங், வாழை இலை திருமண விருந்து, பிராமண சமையல் & கேட்டரிங் வாடகை பாத்திரங்கள். தொடர்பு: +91 7200015790.'
-    : 'Kanchi Ambal Catering (காஞ்சி அம்பாள் கேட்டரிங்) provides premier authentic pure vegetarian catering, traditional South Indian banana leaf wedding feasts, Brahmin catering & utensil rentals in Kanchipuram. Call: +91 7200015790.';
+    ? 'காஞ்சி அம்பாள் கேட்டரிங் - காஞ்சிபுரத்தில் திருமணம், பிறந்தநாள், குடும்ப நிகழ்வுகளுக்கு பாரம்பரிய சைவ கேட்டரிங், வாழை இலை விருந்து, பிராமண சமையல் & வாடகை பாத்திரங்கள். தொடர்பு: +91 7200015790.'
+    : 'Kanchi Ambal Catering offers traditional South Indian catering services in Kanchipuram for weddings, birthdays, family functions and special occasions. Explore our food menu and contact us for catering orders.';
+
+  // Update html lang attribute dynamically
+  document.documentElement.lang = isTa ? 'ta-IN' : 'en-IN';
 
   document.title = title;
 

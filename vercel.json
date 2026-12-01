@@ -1,9 +1,7 @@
 {
-  "cleanUrls": true,
-  "trailingSlash": false,
   "rewrites": [
     {
-      "source": "/((?!sitemap\\.xml$|robots\\.txt$|google[a-zA-Z0-9_-]*\\.html$|assets/|.*\\.(?:ico|png|jpg|jpeg|webp|svg|css|js|json|txt|xml|woff2?)).*)",
+      "source": "/(.*)",
       "destination": "/index.html"
     }
   ],

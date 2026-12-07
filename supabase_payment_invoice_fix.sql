@@ -33,10 +33,12 @@ ALTER TABLE public.orders
   ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW();
 
 ALTER TABLE public.payments
-  ADD COLUMN IF NOT EXISTS transaction_ref TEXT,
+  ADD COLUMN IF NOT EXISTS transaction_reference TEXT,
   ADD COLUMN IF NOT EXISTS notes TEXT,
-  ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ DEFAULT NOW(),
-  ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW();
+  ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ;
+
+ALTER TABLE public.payments
+  ALTER COLUMN created_at SET DEFAULT NOW();
 
 -- Ensure payments amount check constraint enforces positive values
 DO $$
@@ -107,11 +109,11 @@ BEGIN
           'amount', ROUND(amount, 2),
           'date', to_char(payment_date AT TIME ZONE 'UTC', 'YYYY-MM-DD'),
           'method', payment_method,
-          'transactionRef', transaction_ref,
+          'transactionRef', transaction_reference,
           'note', notes,
           'createdAt', created_at
         )
-        ORDER BY payment_date ASC, created_at ASC
+        ORDER BY payment_date ASC, created_at ASC NULLS LAST
       ) FILTER (WHERE amount > 0),
       '[]'::jsonb
     )
@@ -231,7 +233,7 @@ CREATE OR REPLACE FUNCTION public.record_order_payment(
   p_payment_method TEXT,
   p_payment_date TIMESTAMPTZ,
   p_notes TEXT DEFAULT NULL,
-  p_transaction_ref TEXT DEFAULT NULL
+  p_transaction_reference TEXT DEFAULT NULL
 )
 RETURNS JSONB
 LANGUAGE plpgsql
@@ -288,20 +290,16 @@ BEGIN
     amount,
     payment_method,
     payment_date,
-    transaction_ref,
-    notes,
-    created_at,
-    updated_at
+    transaction_reference,
+    notes
   )
   VALUES (
     p_order_id,
     v_amount,
     TRIM(p_payment_method),
     COALESCE(p_payment_date, NOW()),
-    NULLIF(TRIM(COALESCE(p_transaction_ref, '')), ''),
-    NULLIF(TRIM(COALESCE(p_notes, '')), ''),
-    NOW(),
-    NOW()
+    NULLIF(TRIM(COALESCE(p_transaction_reference, '')), ''),
+    NULLIF(TRIM(COALESCE(p_notes, '')), '')
   )
   RETURNING id INTO v_payment_id;
 
@@ -323,7 +321,7 @@ CREATE OR REPLACE FUNCTION public.update_order_payment(
   p_payment_method TEXT,
   p_payment_date TIMESTAMPTZ,
   p_notes TEXT DEFAULT NULL,
-  p_transaction_ref TEXT DEFAULT NULL
+  p_transaction_reference TEXT DEFAULT NULL
 )
 RETURNS JSONB
 LANGUAGE plpgsql
@@ -373,9 +371,8 @@ BEGIN
     amount = v_amount,
     payment_method = TRIM(COALESCE(p_payment_method, payment_method)),
     payment_date = COALESCE(p_payment_date, payment_date),
-    transaction_ref = NULLIF(TRIM(COALESCE(p_transaction_ref, '')), ''),
-    notes = NULLIF(TRIM(COALESCE(p_notes, '')), ''),
-    updated_at = NOW()
+    transaction_reference = NULLIF(TRIM(COALESCE(p_transaction_reference, '')), ''),
+    notes = NULLIF(TRIM(COALESCE(p_notes, '')), '')
   WHERE id = p_payment_id;
 
   v_summary := public.recalculate_order_payment_summary(v_order_id);

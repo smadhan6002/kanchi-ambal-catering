@@ -89,13 +89,21 @@ export const invoiceService = {
     if (!(await hasAuthenticatedSession())) return this.getAll();
 
     try {
-      const { data, error } = await supabase
+      let { data, error } = await supabase
         .from('invoices')
         .select('*')
-        .order('created_at', { ascending: false });
+        .order('generated_at', { ascending: false });
+
+      if (error) {
+        const retry = await supabase.from('invoices').select('*');
+        data = retry.data;
+        error = retry.error;
+      }
 
       if (!error && Array.isArray(data)) {
-        const mapped: Invoice[] = data.map(mapRowToInvoice);
+        const mapped: Invoice[] = data
+          .map(mapRowToInvoice)
+          .sort((a, b) => new Date(b.generatedAt).getTime() - new Date(a.generatedAt).getTime());
         localStorage.setItem(INVOICES_KEY, JSON.stringify(mapped));
         return mapped;
       }
@@ -138,11 +146,17 @@ export const invoiceService = {
     // Fetch existing revisions directly from Supabase if connected
     let existingRevisions: Invoice[] = [];
     if (isSupabaseConfigured) {
-      const { data, error } = await supabase
+      let { data, error } = await supabase
         .from('invoices')
         .select('*')
         .eq('order_id', orderUuid)
-        .order('created_at', { ascending: false });
+        .order('generated_at', { ascending: false });
+
+      if (error) {
+        const retry = await supabase.from('invoices').select('*').eq('order_id', orderUuid);
+        data = retry.data;
+        error = retry.error;
+      }
 
       if (!error && Array.isArray(data)) {
         existingRevisions = data.map(mapRowToInvoice).sort((a, b) => {
@@ -212,6 +226,16 @@ export const invoiceService = {
           payment_status: summary.paymentStatus,
         });
         error = retry.error;
+
+        if (error && isMissingColumnError(error)) {
+          const minimalRetry = await supabase.from('invoices').insert({
+            id: uuid,
+            invoice_number: invoiceNum,
+            order_id: orderUuid,
+            total_amount: summary.totalAmount,
+          });
+          error = minimalRetry.error;
+        }
       }
 
       if (error) {

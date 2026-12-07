@@ -164,6 +164,7 @@ export interface PaymentEntryValidationInput {
   totalAmount: number;
   existingPayments: OrderPayment[];
   editingPaymentId?: string | null;
+  isSettlementConfirmation?: boolean;
 }
 
 export function validatePaymentEntry(input: PaymentEntryValidationInput): {
@@ -219,22 +220,28 @@ export function validatePaymentEntry(input: PaymentEntryValidationInput): {
     };
   }
 
-  // Prevent accidental duplicate payment submissions (identical amount + date + method + transactionRef)
+  // Prevent duplicate transaction references and accidental rapid double submissions
   if (!input.editingPaymentId) {
     const normRef = (input.transactionRef || '').trim().toLowerCase();
     const normNote = (input.note || '').trim().toLowerCase();
     const isDuplicate = otherPayments.some((p) => {
+      const pRef = (p.transactionRef || '').trim().toLowerCase();
+      // Duplicate non-empty transaction reference on the same order is always invalid
+      if (normRef && pRef && normRef === pRef) return true;
+
       const sameAmount = toPaise(p.amount) === amtPaise;
       const sameDate = (p.date || '').trim() === input.date.trim();
       const sameMethod = (p.method || '').trim().toLowerCase() === input.method.trim().toLowerCase();
-      const pRef = (p.transactionRef || '').trim().toLowerCase();
       const pNote = (p.note || '').trim().toLowerCase();
       if (!sameAmount || !sameDate || !sameMethod) return false;
-      // Match if both share identical transaction ref OR if created identically within last 30 seconds
-      if (normRef && pRef && normRef === pRef) return true;
-      if (p.createdAt) {
+
+      // Explicit Full Payment Settlement confirmation of remaining balance (e.g. Case 3: ₹15k + ₹15k) is allowed unless transaction_reference collides
+      if (input.isSettlementConfirmation) return false;
+
+      // Rapid accidental double-submit guard (within 4 seconds with identical note & no distinct reference)
+      if (p.createdAt && normNote === pNote && !normRef) {
         const ageMs = Date.now() - new Date(p.createdAt).getTime();
-        if (ageMs >= 0 && ageMs < 30_000 && normNote === pNote) return true;
+        if (ageMs >= 0 && ageMs < 4_000) return true;
       }
       return false;
     });

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import {
   Search,
   ChevronDown,
@@ -116,6 +116,7 @@ const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose,
   const [toast, setToast] = useState('');
   const [downloadingInvoice, setDownloadingInvoice] = useState(false);
   const [loadingPayments, setLoadingPayments] = useState(false);
+  const [paymentsLoadError, setPaymentsLoadError] = useState('');
   const [isSubmittingPayment, setIsSubmittingPayment] = useState(false);
   const [isDeletingPayment, setIsDeletingPayment] = useState(false);
 
@@ -139,36 +140,40 @@ const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose,
     setTimeout(() => setToast(''), 3000);
   }
 
-  // Fetch authoritative payments from Supabase when order is opened
-  useEffect(() => {
-    let isMounted = true;
-    async function loadFreshPayments() {
+  const fetchLivePayments = useCallback(
+    async (isCancelledCheck?: () => boolean) => {
       if (!initialOrder?.id) return;
       setLoadingPayments(true);
+      setPaymentsLoadError('');
       try {
         const fresh = await orderService.getPaymentsForOrder(initialOrder.id);
-        if (isMounted && Array.isArray(fresh)) {
+        if (!isCancelledCheck?.() && Array.isArray(fresh)) {
           setPayments(fresh);
         }
       } catch (err: any) {
-        console.warn('Failed to load fresh payments from Supabase:', err);
-        if (isMounted) {
-          setPayError(
-            err?.message ||
-              (isTa
-                ? 'Supabase-இலிருந்து கட்டண விவரங்களை ஏற்ற முடியவில்லை.'
-                : 'Failed to load live payment records from Supabase.')
+        console.error('[AdminOrders] Failed to fetch payment records:', err);
+        if (!isCancelledCheck?.()) {
+          setPaymentsLoadError(
+            isTa
+              ? 'கட்டண வரலாற்றை ஏற்ற முடியவில்லை. தயவுசெய்து மீண்டும் முயற்சிக்கவும்.'
+              : 'Unable to load payment history. Please retry.'
           );
         }
       } finally {
-        if (isMounted) setLoadingPayments(false);
+        if (!isCancelledCheck?.()) setLoadingPayments(false);
       }
-    }
-    loadFreshPayments();
+    },
+    [initialOrder?.id, isTa]
+  );
+
+  // Fetch authoritative payments from Supabase when order is opened
+  useEffect(() => {
+    let cancelled = false;
+    fetchLivePayments(() => cancelled);
     return () => {
-      isMounted = false;
+      cancelled = true;
     };
-  }, [initialOrder?.id, isTa]);
+  }, [fetchLivePayments]);
 
   // Automatic Dynamic Calculations (single source of truth)
   const total = roundCurrency(totalAmt === '' ? 0 : totalAmt);
@@ -184,6 +189,13 @@ const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose,
     adminNotes !== (order.adminNotes || '');
 
   function openAddPaymentModal(mode: 'standard' | 'partial_status' | 'full_confirm' = 'standard') {
+    if (loadingPayments || paymentsLoadError) {
+      setPayError(
+        paymentsLoadError ||
+          (isTa ? 'முதலில் கட்டண வரலாற்றை ஏற்றவும்.' : 'Unable to load payment history. Please retry.')
+      );
+      return;
+    }
     setEditingPaymentId(null);
     setPaymentModalMode(mode);
     setPayAmountInput(mode === 'full_confirm' && currentBalanceDue > 0 ? String(currentBalanceDue) : '');
@@ -211,6 +223,13 @@ const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose,
 
   async function handlePaymentStatusDropdownChange(targetStatus: CanonicalPaymentStatus) {
     setPayError('');
+    if (loadingPayments || paymentsLoadError) {
+      setPayError(
+        paymentsLoadError ||
+          (isTa ? 'முதலில் கட்டண வரலாற்றை ஏற்றவும்.' : 'Unable to load payment history. Please retry.')
+      );
+      return;
+    }
     if (targetStatus === currentPayStatus) {
       return;
     }
@@ -233,16 +252,18 @@ const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose,
       const updated = await orderService.syncOrderPaymentStatus(order.id, targetStatus, total);
       setOrder(updated);
       onUpdated();
-      showToast(isTa ? 'கட்டண நிலை ஒத்திசைக்கப்பட்டது.' : 'Payment status synchronized.');
+      showToast(isTa ? 'கட்டண நிலை வெற்றிகரமாக புதுப்பிக்கப்பட்டது.' : 'Payment status updated successfully.');
     } catch (err: any) {
-      setPayError(err?.message || 'Failed to synchronize payment status.');
+      setPayError(err?.message || 'Payment status could not be updated.');
     }
   }
 
   async function handleSavePayment(e?: React.FormEvent) {
     if (e) e.preventDefault();
+    if (isSubmittingPayment) return;
     setModalError('');
 
+    const isSettlement = paymentModalMode === 'full_confirm';
     const amt = roundCurrency(payAmountInput);
     const validation = validatePaymentEntry({
       amount: amt,
@@ -253,6 +274,7 @@ const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose,
       totalAmount: total,
       existingPayments: payments,
       editingPaymentId,
+      isSettlementConfirmation: isSettlement,
     });
 
     if (!validation.valid) {
@@ -260,7 +282,7 @@ const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose,
       return;
     }
 
-    if (paymentModalMode === 'full_confirm' && !fullPayConfirmed) {
+    if (isSettlement && !fullPayConfirmed) {
       setModalError(
         isTa
           ? 'முழுத் தொகையும் பெறப்பட்டதை உறுதிப்படுத்தும் பெட்டியைத் தேர்ந்தெடுக்கவும்.'
@@ -299,17 +321,18 @@ const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose,
             transactionRef: payRefInput.trim() || undefined,
             note: payNoteInput.trim() || undefined,
           },
-          total
+          total,
+          { isSettlementConfirmation: isSettlement }
         );
         setOrder(result.order);
         setPayments(result.payments);
         setIsPaymentModalOpen(false);
         onUpdated();
-        showToast(isTa ? 'கட்டணம் வெற்றிகரமாக சேர்க்கப்பட்டது.' : 'Payment added successfully.');
+        showToast(isTa ? 'கட்டணம் வெற்றிகரமாக சேமிக்கப்பட்டது.' : 'Payment saved successfully.');
       }
     } catch (err: any) {
       console.error('Save payment error:', err);
-      setModalError(err.message || 'Failed to save payment to Supabase.');
+      setModalError(err.message || 'Payment could not be saved.');
     } finally {
       setIsSubmittingPayment(false);
     }
@@ -379,6 +402,7 @@ const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose,
     try {
       // Query authoritative fresh order & payments from Supabase before generating PDF
       const { order: verifiedOrder } = await orderService.getFreshOrderWithPayments(order.id);
+      setPaymentsLoadError('');
       setOrder(verifiedOrder);
       setPayments(verifiedOrder.payments || []);
       setTotalAmt(String(verifiedOrder.totalAmount || ''));
@@ -700,11 +724,12 @@ const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose,
                   <select
                     id="order-payment-status-select"
                     data-testid="payment-status-select"
+                    disabled={loadingPayments || Boolean(paymentsLoadError)}
                     value={currentPayStatus}
                     onChange={(e) =>
                       handlePaymentStatusDropdownChange(e.target.value as CanonicalPaymentStatus)
                     }
-                    className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-primary/40 bg-white cursor-pointer"
+                    className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-primary/40 bg-white cursor-pointer disabled:bg-slate-100 disabled:text-slate-400 disabled:cursor-not-allowed"
                   >
                     {PAYMENT_STATUS_OPTIONS.map((opt) => (
                       <option key={opt} value={opt}>
@@ -720,12 +745,13 @@ const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose,
                 <div className="flex items-center justify-between mb-3">
                   <h5 className="text-xs font-bold text-slate-700 uppercase tracking-wider">
                     {isTa ? 'பணம் செலுத்திய விவரங்கள்' : 'Payment History'}{' '}
-                    {payments.length > 0 && `(${payments.length})`}
+                    {!paymentsLoadError && payments.length > 0 && `(${payments.length})`}
                   </h5>
                   <button
                     type="button"
+                    disabled={loadingPayments || Boolean(paymentsLoadError)}
                     onClick={() => openAddPaymentModal('standard')}
-                    className="inline-flex items-center gap-1.5 bg-primary hover:bg-primary/90 text-white text-xs font-medium px-3 py-1.5 rounded-lg shadow-sm transition-colors cursor-pointer"
+                    className="inline-flex items-center gap-1.5 bg-primary hover:bg-primary/90 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-medium px-3 py-1.5 rounded-lg shadow-sm transition-colors cursor-pointer"
                   >
                     <Plus size={14} />
                     {isTa ? 'கட்டணம் சேர்க்க' : 'Add Payment'}
@@ -740,6 +766,28 @@ const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose,
                         ? 'Supabase-இலிருந்து கட்டண விவரங்கள் ஏற்றப்படுகின்றன…'
                         : 'Loading payment history from Supabase…'}
                     </span>
+                  </div>
+                ) : paymentsLoadError ? (
+                  <div
+                    role="alert"
+                    className="py-5 px-4 text-center text-xs bg-red-50 text-red-700 rounded-xl border border-red-200 space-y-2.5"
+                  >
+                    <div className="flex items-center justify-center gap-1.5 font-semibold">
+                      <AlertTriangle size={15} />
+                      <span>{paymentsLoadError}</span>
+                    </div>
+                    <p className="text-[11px] text-red-600">
+                      {isTa
+                        ? 'உண்மையான கட்டண நிலுவையை உறுதிசெய்யும் வரை புதிய கட்டணங்களைச் சேர்க்க முடியாது.'
+                        : 'New payment entries are paused until actual saved payments are loaded from Supabase.'}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => fetchLivePayments()}
+                      className="inline-flex items-center gap-1.5 bg-red-600 hover:bg-red-700 text-white px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer"
+                    >
+                      {isTa ? 'மீண்டும் முயற்சிக்கவும்' : 'Retry'}
+                    </button>
                   </div>
                 ) : payments.length === 0 ? (
                   <div className="py-6 text-center text-xs text-slate-400 bg-slate-50 rounded-lg border border-dashed border-slate-200">
@@ -804,22 +852,36 @@ const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose,
                 <div className="flex justify-between items-center text-slate-600 text-xs">
                   <span>{isTa ? 'செலுத்திய தொகை:' : 'Total Paid:'}</span>
                   <span className="font-bold text-sm text-green-700">
-                    {formatInrCurrency(currentTotalPaid)}
+                    {paymentsLoadError
+                      ? isTa
+                        ? 'சரிபார்க்க முடியவில்லை'
+                        : 'Unable to verify'
+                      : formatInrCurrency(currentTotalPaid)}
                   </span>
                 </div>
                 <div className="flex justify-between items-center text-slate-600 text-xs">
                   <span>{isTa ? 'மீதமுள்ள தொகை:' : 'Balance Due:'}</span>
                   <span className="font-bold text-sm text-slate-900">
-                    {formatInrCurrency(currentBalanceDue)}
+                    {paymentsLoadError
+                      ? isTa
+                        ? 'சரிபார்க்க முடியவில்லை'
+                        : 'Unable to verify'
+                      : formatInrCurrency(currentBalanceDue)}
                   </span>
                 </div>
                 <div className="flex justify-between items-center text-slate-600 text-xs pt-2 border-t border-slate-200">
                   <span>{isTa ? 'கட்டண நிலை:' : 'Payment Status:'}</span>
-                  <span
-                    className={`inline-flex px-2 py-0.5 rounded-full text-xs font-semibold ${PAYMENT_STATUS_BADGE_CLASSES[currentPayStatus]}`}
-                  >
-                    {getPaymentStatusLabel(currentPayStatus, lang)}
-                  </span>
+                  {paymentsLoadError ? (
+                    <span className="inline-flex px-2 py-0.5 rounded-full text-xs font-semibold bg-slate-200 text-slate-700">
+                      {isTa ? 'ஏற்ற முடியவில்லை' : 'Retry required'}
+                    </span>
+                  ) : (
+                    <span
+                      className={`inline-flex px-2 py-0.5 rounded-full text-xs font-semibold ${PAYMENT_STATUS_BADGE_CLASSES[currentPayStatus]}`}
+                    >
+                      {getPaymentStatusLabel(currentPayStatus, lang)}
+                    </span>
+                  )}
                 </div>
               </div>
             </div>

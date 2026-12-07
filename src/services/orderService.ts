@@ -15,6 +15,11 @@ import {
   validatePaymentEntry,
   type OrderPaymentSummary,
 } from '../utils/paymentCalculations';
+import {
+  paymentService,
+  isPaymentSchemaError,
+  syncOrderSummaryColumns,
+} from './paymentService';
 
 const ORDERS_KEY = 'annapoorna_orders';
 const ORDER_COUNTER_KEY = 'annapoorna_order_counter';
@@ -48,20 +53,6 @@ function generateOrderId(existingOrders: Order[] = []): string {
   return candidate;
 }
 
-function isMissingSchemaError(err: { code?: string; message?: string } | null | undefined): boolean {
-  if (!err) return false;
-  const code = err.code || '';
-  const msg = (err.message || '').toLowerCase();
-  return (
-    code === '42703' ||
-    code === '42883' ||
-    code === 'PGRST202' ||
-    code === 'PGRST204' ||
-    msg.includes('does not exist') ||
-    msg.includes('could not find')
-  );
-}
-
 /**
  * Returns only valid recorded payments for an order.
  * Never fabricates synthetic Cash payments from balance fields.
@@ -71,33 +62,6 @@ export function normalizeOrderPayments(order: Order): OrderPayment[] {
 }
 
 export { getOrderTotalPaid, getOrderBalanceDue, getOrderPaymentStatus, normalizePaymentStatus };
-
-function mapPaymentRowToOrderPayment(p: Record<string, any>): OrderPayment {
-  let noteText = p.notes ? String(p.notes) : '';
-  let txRef = p.transaction_ref ? String(p.transaction_ref).trim() : '';
-
-  if (!txRef && noteText) {
-    const refMatch = noteText.match(/^\[Ref:\s*([^\]]+)\]\s*(.*)$/i);
-    if (refMatch) {
-      txRef = refMatch[1].trim();
-      noteText = refMatch[2].trim();
-    }
-  }
-
-  const rawDate = p.payment_date ? String(p.payment_date) : '';
-  const dateOnly = rawDate.includes('T') ? rawDate.split('T')[0] : rawDate;
-
-  return {
-    id: String(p.id),
-    orderId: p.order_id ? String(p.order_id) : undefined,
-    amount: roundCurrency(p.amount),
-    date: dateOnly || new Date().toISOString().split('T')[0],
-    method: (p.payment_method || 'UPI') as PaymentMethod,
-    transactionRef: txRef || undefined,
-    note: noteText || undefined,
-    createdAt: p.created_at ? String(p.created_at) : undefined,
-  };
-}
 
 function applySummaryToOrder(
   order: Order,
@@ -114,98 +78,6 @@ function applySummaryToOrder(
     paymentStatus: summary.paymentStatus,
   };
   return { order: updated, summary };
-}
-
-async function updateOrderRowSummaryInSupabase(
-  orderUuid: string,
-  summary: OrderPaymentSummary,
-  extraFields: Record<string, any> = {}
-): Promise<void> {
-  if (!isSupabaseConfigured) return;
-
-  const fullPayload: Record<string, any> = {
-    total_amount: summary.totalAmount,
-    advance_amount: summary.totalPaid,
-    paid_amount: summary.totalPaid,
-    balance_paid: 0,
-    balance_amount: summary.balanceDue,
-    payment_status: summary.paymentStatus,
-    payments: summary.payments,
-    updated_at: new Date().toISOString(),
-    ...extraFields,
-  };
-
-  let { error } = await supabase.from('orders').update(fullPayload).eq('id', orderUuid);
-
-  if (error && isMissingSchemaError(error)) {
-    const {
-      paid_amount: _pa,
-      balance_paid: _bp,
-      payments: _pm,
-      updated_at: _ua,
-      ...basePayload
-    } = fullPayload;
-    const retry = await supabase.from('orders').update(basePayload).eq('id', orderUuid);
-    error = retry.error;
-  }
-
-  if (error) {
-    throw new Error(`Failed to synchronize order totals in Supabase: ${error.message}`);
-  }
-}
-
-async function insertPaymentRowInSupabase(
-  orderUuid: string,
-  payment: Omit<OrderPayment, 'id'>
-): Promise<OrderPayment> {
-  const cleanNote = payment.note?.trim() || null;
-  const cleanRef = payment.transactionRef?.trim() || null;
-  const isoDate = `${payment.date}T00:00:00.000Z`;
-
-  const { data: rows, error } = await supabase
-    .from('payments')
-    .insert({
-      order_id: orderUuid,
-      amount: roundCurrency(payment.amount),
-      payment_method: payment.method,
-      payment_date: isoDate,
-      transaction_ref: cleanRef,
-      notes: cleanNote,
-    })
-    .select();
-
-  if (error && isMissingSchemaError(error)) {
-    const combinedNote = cleanRef
-      ? `[Ref: ${cleanRef}] ${cleanNote || ''}`.trim()
-      : cleanNote;
-    const fallback = await supabase
-      .from('payments')
-      .insert({
-        order_id: orderUuid,
-        amount: roundCurrency(payment.amount),
-        payment_method: payment.method,
-        payment_date: isoDate,
-        notes: combinedNote,
-      })
-      .select();
-
-    if (fallback.error) {
-      throw new Error(`Failed to save payment to Supabase (${fallback.error.code || 'DB_ERROR'}): ${fallback.error.message}`);
-    }
-    if (!fallback.data || fallback.data.length === 0) {
-      throw new Error('Supabase did not return the inserted payment record.');
-    }
-    return mapPaymentRowToOrderPayment(fallback.data[0]);
-  }
-
-  if (error) {
-    throw new Error(`Failed to save payment to Supabase (${error.code || 'DB_ERROR'}): ${error.message}`);
-  }
-  if (!rows || rows.length === 0) {
-    throw new Error('Supabase did not return the inserted payment record.');
-  }
-
-  return mapPaymentRowToOrderPayment(rows[0]);
 }
 
 interface SupabaseOrderRow {
@@ -407,7 +279,7 @@ export const orderService = {
 
       if (Array.isArray(orderRows)) {
         const itemsByOrderId: Record<string, Order['items']> = {};
-        const paymentsByOrderId: Record<string, OrderPayment[]> = {};
+        let paymentsByOrderId: Record<string, OrderPayment[]> = {};
         let paymentsQuerySucceeded = false;
 
         if (orderRows.length > 0) {
@@ -433,24 +305,12 @@ export const orderService = {
             });
           }
 
-          // Fetch payments authoritatively from public.payments
+          // Fetch payments via centralized paymentService (never fails on null created_at)
           try {
-            const { data: payRows, error: payErr } = await supabase
-              .from('payments')
-              .select('*')
-              .in('order_id', orderIds)
-              .order('payment_date', { ascending: true })
-              .order('created_at', { ascending: true });
-
-            if (!payErr && Array.isArray(payRows)) {
-              paymentsQuerySucceeded = true;
-              payRows.forEach((p) => {
-                if (!paymentsByOrderId[p.order_id]) paymentsByOrderId[p.order_id] = [];
-                paymentsByOrderId[p.order_id].push(mapPaymentRowToOrderPayment(p));
-              });
-            }
+            paymentsByOrderId = await paymentService.fetchPaymentsForOrders(orderIds);
+            paymentsQuerySucceeded = true;
           } catch (payErr) {
-            console.warn('[orderService] Failed to load payments in sync:', payErr);
+            console.error('[orderService] Failed to load payments in sync:', payErr);
           }
         }
 
@@ -463,10 +323,10 @@ export const orderService = {
           const localMatch = localMap.get(ord.orderNumber || ord.id);
           ord.items = (dbItems && dbItems.length > 0) ? dbItems : (localMatch?.items || []);
 
-          // Authoritative: if public.payments succeeded (even with [] rows), never resurrect deleted cache entries
+          // Never assume zero payments when the payments query failed
           const authoritativePayments = paymentsQuerySucceeded
             ? (paymentsByOrderId[ord.id] || [])
-            : getValidOrderPayments(ord.payments);
+            : (localMatch?.payments?.length ? localMatch.payments : getValidOrderPayments(ord.payments));
 
           return applySummaryToOrder(ord, ord.totalAmount, authoritativePayments).order;
         });
@@ -573,7 +433,7 @@ export const orderService = {
       let ordResult = await supabase.from('orders').insert(fullRow);
 
       // If full row fails due to missing schema columns, fallback to base table schema
-      if (ordResult.error && isMissingSchemaError(ordResult.error)) {
+      if (ordResult.error && isPaymentSchemaError(ordResult.error)) {
         console.warn('[orderService] Full row insert failed, attempting base schema fallback:', ordResult.error.message);
         const combinedNotes = `[Address: ${order.eventAddress || 'Not specified'}] [Event: ${order.eventType || 'Catering'}] [Source: ${order.orderSource || 'Website'}] ${order.notes || ''}`.trim();
 
@@ -609,24 +469,27 @@ export const orderService = {
 
       // Persist any initial payments (manual Admin Add Order) into public.payments
       if (validPayments.length > 0) {
-        const persistedPayments: OrderPayment[] = [];
+        let latestPayments: OrderPayment[] = [];
         for (const p of validPayments) {
-          const savedPay = await insertPaymentRowInSupabase(orderUuid, {
-            orderId: orderUuid,
-            amount: p.amount,
-            date: p.date || data.orderDate || new Date().toISOString().split('T')[0],
-            method: p.method || 'UPI',
-            transactionRef: p.transactionRef,
-            note: p.note,
+          const saved = await paymentService.insertPayment({
+            orderUuid,
+            totalAmount: initialSummary.totalAmount,
+            payment: {
+              orderId: orderUuid,
+              amount: p.amount,
+              date: p.date || data.orderDate || new Date().toISOString().split('T')[0],
+              method: p.method || 'UPI',
+              transactionRef: p.transactionRef,
+              note: p.note,
+            },
           });
-          persistedPayments.push(savedPay);
+          latestPayments = saved.payments;
         }
-        const synced = applySummaryToOrder(order, order.totalAmount, persistedPayments);
+        const synced = applySummaryToOrder(order, order.totalAmount, latestPayments);
         order.payments = synced.order.payments;
         order.advanceAmount = synced.summary.totalPaid;
         order.balancePaid = 0;
         order.paymentStatus = synced.summary.paymentStatus;
-        await updateOrderRowSummaryInSupabase(orderUuid, synced.summary);
       }
 
       console.log(`[orderService] Order ${orderNumber} created successfully in Supabase.`);
@@ -711,7 +574,7 @@ export const orderService = {
       if (changes.adminNotes !== undefined) {
         extra.admin_notes = nextOrder.adminNotes || null;
       }
-      await updateOrderRowSummaryInSupabase(orderUuid, summary, extra).catch((err) => {
+      await syncOrderSummaryColumns(orderUuid, summary, extra).catch((err) => {
         console.warn('[orderService] Supabase update warning:', err.message);
       });
     }
@@ -755,22 +618,8 @@ export const orderService = {
     }
 
     const orderUuid = await this.resolveOrderUuid(orderId);
-    const { data: rows, error } = await supabase
-      .from('payments')
-      .select('*')
-      .eq('order_id', orderUuid)
-      .order('payment_date', { ascending: true })
-      .order('created_at', { ascending: true });
+    const payments = await paymentService.fetchPaymentsForOrder(orderUuid);
 
-    if (error) {
-      throw new Error(`Failed to fetch payment records from Supabase: ${error.message}`);
-    }
-
-    const payments: OrderPayment[] = Array.isArray(rows)
-      ? rows.map(mapPaymentRowToOrderPayment).filter((p) => roundCurrency(p.amount) > 0)
-      : [];
-
-    // Synchronize local cache with authoritative Supabase payments
     const all = this.getAll();
     const idx = all.findIndex((o) => o.id === orderId || o.orderNumber === orderId || o.id === orderUuid);
     if (idx !== -1) {
@@ -810,26 +659,12 @@ export const orderService = {
     }
 
     const orderUuid = String(ordRow.id);
-
-    const { data: payRows, error: payErr } = await supabase
-      .from('payments')
-      .select('*')
-      .eq('order_id', orderUuid)
-      .order('payment_date', { ascending: true })
-      .order('created_at', { ascending: true });
-
-    if (payErr) {
-      throw new Error(`Failed to verify live payment records from Supabase: ${payErr.message}`);
-    }
+    const freshPayments = await paymentService.fetchPaymentsForOrder(orderUuid);
 
     const { data: itemRows } = await supabase
       .from('order_items')
       .select('*')
       .eq('order_id', orderUuid);
-
-    const freshPayments: OrderPayment[] = Array.isArray(payRows)
-      ? payRows.map(mapPaymentRowToOrderPayment).filter((p) => roundCurrency(p.amount) > 0)
-      : [];
 
     const mappedOrder = mapRowToOrder(ordRow as SupabaseOrderRow);
     const localMatch = this.getById(orderUuid) || this.getById(mappedOrder.orderNumber || orderId);
@@ -858,7 +693,7 @@ export const orderService = {
       dbPaid !== verified.summary.totalPaid ||
       dbBal !== verified.summary.balanceDue
     ) {
-      await updateOrderRowSummaryInSupabase(orderUuid, verified.summary).catch((syncErr) => {
+      await syncOrderSummaryColumns(orderUuid, verified.summary).catch((syncErr) => {
         console.warn('[orderService] Self-heal DB summary warning:', syncErr.message);
       });
     }
@@ -882,72 +717,42 @@ export const orderService = {
   async addPayment(
     orderId: string,
     payment: Omit<OrderPayment, 'id'>,
-    currentTotalAmount?: number
+    currentTotalAmount?: number,
+    options?: { isSettlementConfirmation?: boolean }
   ): Promise<{ order: Order; payments: OrderPayment[]; payment: OrderPayment }> {
     const orderUuid = await this.resolveOrderUuid(orderId);
-    const existingPayments = await this.getPaymentsForOrder(orderUuid).catch(() =>
-      getValidOrderPayments(this.getById(orderId) || this.getById(orderUuid))
-    );
     const localOrder = this.getById(orderId) || this.getById(orderUuid);
     const totalAmt = roundCurrency(
       currentTotalAmount !== undefined ? currentTotalAmount : localOrder?.totalAmount || 0
     );
 
-    const validation = validatePaymentEntry({
-      amount: Number(payment.amount),
-      date: payment.date,
-      method: payment.method,
-      transactionRef: payment.transactionRef,
-      note: payment.note,
-      totalAmount: totalAmt,
-      existingPayments,
-    });
-    if (!validation.valid) {
-      throw new Error(validation.errorEn || 'Invalid payment entry.');
-    }
-
-    let createdPayment: OrderPayment | undefined;
     let freshPayments: OrderPayment[];
+    let createdPayment: OrderPayment;
 
     if (isSupabaseConfigured) {
-      let rpcDone = false;
-      try {
-        const { data: rpcRes, error: rpcErr } = await supabase.rpc('record_order_payment', {
-          p_order_id: orderUuid,
-          p_amount: roundCurrency(payment.amount),
-          p_payment_method: payment.method,
-          p_payment_date: `${payment.date}T00:00:00.000Z`,
-          p_transaction_ref: payment.transactionRef?.trim() || null,
-          p_notes: payment.note?.trim() || null,
-        });
-
-        if (!rpcErr && rpcRes && rpcRes.payment_id) {
-          rpcDone = true;
-          createdPayment = {
-            id: String(rpcRes.payment_id),
-            orderId: orderUuid,
-            amount: roundCurrency(payment.amount),
-            date: payment.date,
-            method: payment.method,
-            transactionRef: payment.transactionRef?.trim() || undefined,
-            note: payment.note?.trim() || undefined,
-          };
-        } else if (rpcErr && !isMissingSchemaError(rpcErr)) {
-          throw new Error(rpcErr.message);
-        }
-      } catch (err: any) {
-        if (err instanceof Error && !isMissingSchemaError({ message: err.message })) {
-          throw err;
-        }
-        rpcDone = false;
-      }
-
-      if (!rpcDone) {
-        createdPayment = await insertPaymentRowInSupabase(orderUuid, payment);
-      }
-
-      freshPayments = await this.getPaymentsForOrder(orderUuid);
+      const saved = await paymentService.insertPayment({
+        orderUuid,
+        totalAmount: totalAmt,
+        payment,
+        isSettlementConfirmation: options?.isSettlementConfirmation,
+      });
+      freshPayments = saved.payments;
+      createdPayment = saved.payment;
     } else {
+      const existingPayments = getValidOrderPayments(localOrder);
+      const validation = validatePaymentEntry({
+        amount: Number(payment.amount),
+        date: payment.date,
+        method: payment.method,
+        transactionRef: payment.transactionRef,
+        note: payment.note,
+        totalAmount: totalAmt,
+        existingPayments,
+        isSettlementConfirmation: options?.isSettlementConfirmation,
+      });
+      if (!validation.valid) {
+        throw new Error(validation.errorEn || 'Invalid payment entry.');
+      }
       createdPayment = {
         id: generateUuid(),
         orderId: orderUuid,
@@ -983,11 +788,7 @@ export const orderService = {
         createdAt: new Date().toISOString(),
       } as Order);
 
-    const { order: updatedOrder, summary } = applySummaryToOrder(baseOrder, totalAmt, freshPayments);
-
-    if (isSupabaseConfigured) {
-      await updateOrderRowSummaryInSupabase(orderUuid, summary);
-    }
+    const { order: updatedOrder } = applySummaryToOrder(baseOrder, totalAmt, freshPayments);
 
     const all = this.getAll();
     const idx = all.findIndex((o) => o.id === orderId || o.orderNumber === orderId || o.id === orderUuid);
@@ -998,12 +799,7 @@ export const orderService = {
     }
     localStorage.setItem(ORDERS_KEY, JSON.stringify(all));
 
-    const matchedCreated =
-      freshPayments.find((p) => p.id === createdPayment?.id) ||
-      createdPayment ||
-      freshPayments[freshPayments.length - 1];
-
-    return { order: updatedOrder, payments: freshPayments, payment: matchedCreated };
+    return { order: updatedOrder, payments: freshPayments, payment: createdPayment };
   },
 
   /**
@@ -1016,91 +812,47 @@ export const orderService = {
     currentTotalAmount?: number
   ): Promise<{ order: Order; payments: OrderPayment[] }> {
     const orderUuid = await this.resolveOrderUuid(orderId);
-    const existingPayments = await this.getPaymentsForOrder(orderUuid).catch(() =>
-      getValidOrderPayments(this.getById(orderId) || this.getById(orderUuid))
-    );
-    const existingTarget = existingPayments.find((p) => p.id === paymentId);
     const localOrder = this.getById(orderId) || this.getById(orderUuid);
     const totalAmt = roundCurrency(
       currentTotalAmount !== undefined ? currentTotalAmount : localOrder?.totalAmount || 0
     );
 
-    const nextAmount = roundCurrency(changes.amount !== undefined ? changes.amount : existingTarget?.amount || 0);
-    const nextDate = changes.date !== undefined ? changes.date : existingTarget?.date || '';
-    const nextMethod = changes.method !== undefined ? changes.method : existingTarget?.method || 'UPI';
-    const nextRef =
-      changes.transactionRef !== undefined ? changes.transactionRef : existingTarget?.transactionRef;
-    const nextNote = changes.note !== undefined ? changes.note : existingTarget?.note;
-
-    const validation = validatePaymentEntry({
-      amount: nextAmount,
-      date: nextDate,
-      method: nextMethod,
-      transactionRef: nextRef,
-      note: nextNote,
-      totalAmount: totalAmt,
-      existingPayments,
-      editingPaymentId: paymentId,
-    });
-    if (!validation.valid) {
-      throw new Error(validation.errorEn || 'Invalid payment update.');
-    }
-
     let freshPayments: OrderPayment[];
 
     if (isSupabaseConfigured) {
-      let rpcDone = false;
-      try {
-        const { error: rpcErr } = await supabase.rpc('update_order_payment', {
-          p_payment_id: paymentId,
-          p_amount: nextAmount,
-          p_payment_method: nextMethod,
-          p_payment_date: `${nextDate}T00:00:00.000Z`,
-          p_transaction_ref: nextRef?.trim() || null,
-          p_notes: nextNote?.trim() || null,
-        });
-        if (!rpcErr) {
-          rpcDone = true;
-        } else if (!isMissingSchemaError(rpcErr)) {
-          throw new Error(rpcErr.message);
-        }
-      } catch (err: any) {
-        if (err instanceof Error && !isMissingSchemaError({ message: err.message })) {
-          throw err;
-        }
-      }
-
-      if (!rpcDone) {
-        const fullUpdate = {
-          amount: nextAmount,
-          payment_method: nextMethod,
-          payment_date: `${nextDate}T00:00:00.000Z`,
-          transaction_ref: nextRef?.trim() || null,
-          notes: nextNote?.trim() || null,
-        };
-        let { error: updErr } = await supabase.from('payments').update(fullUpdate).eq('id', paymentId);
-        if (updErr && isMissingSchemaError(updErr)) {
-          const fallbackNote = nextRef?.trim()
-            ? `[Ref: ${nextRef.trim()}] ${nextNote?.trim() || ''}`.trim()
-            : nextNote?.trim() || null;
-          const retry = await supabase
-            .from('payments')
-            .update({
-              amount: nextAmount,
-              payment_method: nextMethod,
-              payment_date: `${nextDate}T00:00:00.000Z`,
-              notes: fallbackNote,
-            })
-            .eq('id', paymentId);
-          updErr = retry.error;
-        }
-        if (updErr) {
-          throw new Error(`Failed to update payment in Supabase: ${updErr.message}`);
-        }
-      }
-
-      freshPayments = await this.getPaymentsForOrder(orderUuid);
+      const updated = await paymentService.updatePayment({
+        orderUuid,
+        paymentId,
+        totalAmount: totalAmt,
+        changes,
+      });
+      freshPayments = updated.payments;
     } else {
+      const existingPayments = getValidOrderPayments(localOrder);
+      const existingTarget = existingPayments.find((p) => p.id === paymentId);
+      const nextAmount = roundCurrency(
+        changes.amount !== undefined ? changes.amount : existingTarget?.amount || 0
+      );
+      const nextDate = changes.date !== undefined ? changes.date : existingTarget?.date || '';
+      const nextMethod = changes.method !== undefined ? changes.method : existingTarget?.method || 'UPI';
+      const nextRef =
+        changes.transactionRef !== undefined ? changes.transactionRef : existingTarget?.transactionRef;
+      const nextNote = changes.note !== undefined ? changes.note : existingTarget?.note;
+
+      const validation = validatePaymentEntry({
+        amount: nextAmount,
+        date: nextDate,
+        method: nextMethod,
+        transactionRef: nextRef,
+        note: nextNote,
+        totalAmount: totalAmt,
+        existingPayments,
+        editingPaymentId: paymentId,
+      });
+      if (!validation.valid) {
+        throw new Error(validation.errorEn || 'Invalid payment update.');
+      }
+
       freshPayments = existingPayments.map((p) =>
         p.id === paymentId
           ? {
@@ -1115,12 +867,7 @@ export const orderService = {
       );
     }
 
-    const baseOrder = localOrder!;
-    const { order: updatedOrder, summary } = applySummaryToOrder(baseOrder, totalAmt, freshPayments);
-
-    if (isSupabaseConfigured) {
-      await updateOrderRowSummaryInSupabase(orderUuid, summary);
-    }
+    const { order: updatedOrder } = applySummaryToOrder(localOrder!, totalAmt, freshPayments);
 
     const all = this.getAll();
     const idx = all.findIndex((o) => o.id === orderId || o.orderNumber === orderId || o.id === orderUuid);
@@ -1142,45 +889,21 @@ export const orderService = {
   ): Promise<{ order: Order; payments: OrderPayment[] }> {
     const orderUuid = await this.resolveOrderUuid(orderId);
     const localOrder = this.getById(orderId) || this.getById(orderUuid);
-    let freshPayments: OrderPayment[];
-
-    if (isSupabaseConfigured) {
-      let rpcDone = false;
-      try {
-        const { error: rpcErr } = await supabase.rpc('delete_order_payment', {
-          p_payment_id: paymentId,
-        });
-        if (!rpcErr) {
-          rpcDone = true;
-        } else if (!isMissingSchemaError(rpcErr)) {
-          throw new Error(rpcErr.message);
-        }
-      } catch (err: any) {
-        if (err instanceof Error && !isMissingSchemaError({ message: err.message })) {
-          throw err;
-        }
-      }
-
-      if (!rpcDone) {
-        const { error: delErr } = await supabase.from('payments').delete().eq('id', paymentId);
-        if (delErr) {
-          throw new Error(`Failed to delete payment from Supabase: ${delErr.message}`);
-        }
-      }
-
-      freshPayments = await this.getPaymentsForOrder(orderUuid);
-    } else {
-      freshPayments = getValidOrderPayments(localOrder?.payments).filter((p) => p.id !== paymentId);
-    }
-
     const totalAmt = roundCurrency(
       currentTotalAmount !== undefined ? currentTotalAmount : localOrder?.totalAmount || 0
     );
-    const { order: updatedOrder, summary } = applySummaryToOrder(localOrder!, totalAmt, freshPayments);
 
-    if (isSupabaseConfigured) {
-      await updateOrderRowSummaryInSupabase(orderUuid, summary);
-    }
+    const freshPayments = isSupabaseConfigured
+      ? (
+          await paymentService.deletePayment({
+            orderUuid,
+            paymentId,
+            totalAmount: totalAmt,
+          })
+        ).payments
+      : getValidOrderPayments(localOrder?.payments).filter((p) => p.id !== paymentId);
+
+    const { order: updatedOrder } = applySummaryToOrder(localOrder!, totalAmt, freshPayments);
 
     const all = this.getAll();
     const idx = all.findIndex((o) => o.id === orderId || o.orderNumber === orderId || o.id === orderUuid);
@@ -1202,7 +925,7 @@ export const orderService = {
   ): Promise<Order> {
     const orderUuid = await this.resolveOrderUuid(orderId);
     const payments = isSupabaseConfigured
-      ? await this.getPaymentsForOrder(orderUuid)
+      ? await paymentService.fetchPaymentsForOrder(orderUuid)
       : getValidOrderPayments(this.getById(orderId) || this.getById(orderUuid));
 
     const localOrder = this.getById(orderId) || this.getById(orderUuid);
@@ -1221,7 +944,7 @@ export const orderService = {
     const updatedOrder = applySummaryToOrder(localOrder!, totalAmt, payments).order;
 
     if (isSupabaseConfigured) {
-      await updateOrderRowSummaryInSupabase(orderUuid, summary);
+      await syncOrderSummaryColumns(orderUuid, summary);
     }
 
     const all = this.getAll();
@@ -1301,7 +1024,7 @@ export const orderService = {
       if (data.adminNotes !== undefined) {
         extra.admin_notes = data.adminNotes || null;
       }
-      await updateOrderRowSummaryInSupabase(orderUuid, summary, extra);
+      await syncOrderSummaryColumns(orderUuid, summary, extra);
     }
 
     const all = this.getAll();

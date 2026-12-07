@@ -1,5 +1,6 @@
 import type { Customer, Order } from '../types/admin';
 import { orderService } from './orderService';
+import { calculateOrderPaymentSummary } from '../utils/paymentCalculations';
 import { supabase, isSupabaseConfigured, hasAuthenticatedSession } from '../lib/supabase';
 
 const CUSTOMERS_KEY = 'annapoorna_customers';
@@ -285,15 +286,27 @@ export const customerService = {
   getCustomerMetrics(customerIdOrMobile: string): {
     orderCount: number;
     totalSpent: number;
+    totalPaid: number;
+    balanceDue: number;
     lastOrderDate: string | null;
   } {
     const orders = this.getCustomerOrders(customerIdOrMobile);
-    const totalSpent = orders.reduce((sum, o) => sum + (Number(o.totalAmount) || 0), 0);
+    let totalSpent = 0;
+    let totalPaid = 0;
+    let balanceDue = 0;
+    orders.forEach((o) => {
+      const s = calculateOrderPaymentSummary(o.totalAmount, o.payments);
+      totalSpent += s.totalAmount;
+      totalPaid += s.totalPaid;
+      balanceDue += s.balanceDue;
+    });
     const lastOrderDate = orders.length > 0 ? (orders[0].orderDate || orders[0].createdAt.split('T')[0]) : null;
 
     return {
       orderCount: orders.length,
       totalSpent,
+      totalPaid,
+      balanceDue,
       lastOrderDate,
     };
   },

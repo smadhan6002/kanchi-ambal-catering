@@ -14,6 +14,13 @@ import {
   UserCheck,
 } from 'lucide-react';
 import { customerService, normalizeMobile } from '../../services/customerService';
+import { orderService } from '../../services/orderService';
+import {
+  calculateOrderPaymentSummary,
+  formatInrCurrency,
+  getPaymentStatusLabel,
+  PAYMENT_STATUS_BADGE_CLASSES,
+} from '../../utils/paymentCalculations';
 import { useLanguage } from '../../context/LanguageContext';
 import type { Customer } from '../../types/admin';
 
@@ -61,9 +68,14 @@ export const AdminCustomers: React.FC = () => {
 
   function loadCustomers() {
     setCustomers(customerService.getAll());
-    customerService.syncFromSupabase().then((synced) => {
-      if (synced && Array.isArray(synced)) setCustomers(synced);
-    }).catch(() => {});
+    Promise.all([
+      customerService.syncFromSupabase(),
+      orderService.syncFromSupabase(),
+    ])
+      .then(([synced]) => {
+        if (synced && Array.isArray(synced)) setCustomers(synced);
+      })
+      .catch(() => {});
   }
 
   useEffect(() => {
@@ -373,7 +385,7 @@ export const AdminCustomers: React.FC = () => {
                         </span>
                         {metrics.totalSpent > 0 && (
                           <span className="block text-[11px] text-slate-500 font-mono">
-                            ₹{metrics.totalSpent.toLocaleString('en-IN')}
+                            Paid {formatInrCurrency(metrics.totalPaid)} / {formatInrCurrency(metrics.totalSpent)}
                           </span>
                         )}
                       </td>
@@ -534,27 +546,39 @@ export const AdminCustomers: React.FC = () => {
 
                   return (
                     <div className="space-y-2">
-                      {orders.map((ord) => (
-                        <div
-                          key={ord.id}
-                          className="bg-white p-3 rounded-xl border border-slate-200 flex items-center justify-between hover:border-primary/40 transition-colors"
-                        >
-                          <div>
-                            <span className="font-mono text-xs font-bold text-slate-900">{ord.id}</span>
-                            <p className="text-xs text-slate-500">
-                              Date: {ord.orderDate} • {ord.items.length} items • Source: {ord.orderSource || 'Website'}
-                            </p>
+                      {orders.map((ord) => {
+                        const summary = calculateOrderPaymentSummary(ord.totalAmount, ord.payments);
+                        return (
+                          <div
+                            key={ord.id}
+                            className="bg-white p-3 rounded-xl border border-slate-200 flex items-center justify-between hover:border-primary/40 transition-colors"
+                          >
+                            <div>
+                              <span className="font-mono text-xs font-bold text-primary">
+                                {ord.orderNumber || ord.id}
+                              </span>
+                              <p className="text-xs text-slate-500">
+                                Date: {ord.orderDate} • {ord.items.length} items • Source: {ord.orderSource || 'Website'}
+                              </p>
+                            </div>
+                            <div className="text-right">
+                              <p className="font-bold text-sm text-slate-900">
+                                {formatInrCurrency(summary.totalPaid)} / {formatInrCurrency(summary.totalAmount)}
+                              </p>
+                              <div className="flex items-center justify-end gap-1.5 mt-0.5">
+                                <span className="text-[11px] text-slate-500">
+                                  Bal: {formatInrCurrency(summary.balanceDue)}
+                                </span>
+                                <span
+                                  className={`inline-flex px-1.5 py-0.2 rounded-full text-[10px] font-semibold ${PAYMENT_STATUS_BADGE_CLASSES[summary.paymentStatus]}`}
+                                >
+                                  {getPaymentStatusLabel(summary.paymentStatus, lang)}
+                                </span>
+                              </div>
+                            </div>
                           </div>
-                          <div className="text-right">
-                            <p className="font-bold text-sm text-slate-900">
-                              ₹{ord.totalAmount.toLocaleString('en-IN')}
-                            </p>
-                            <span className="text-[11px] font-semibold text-slate-600">
-                              {ord.status}
-                            </span>
-                          </div>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   );
                 })()}

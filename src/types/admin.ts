@@ -44,6 +44,7 @@ export interface OrderPayment {
   amount: number;
   date: string;         // ISO date yyyy-mm-dd
   method: PaymentMethod | string;
+  transactionRef?: string;
   note?: string;
   createdAt?: string;
 }
@@ -132,13 +133,22 @@ export interface Order {
   kitchenSheetStatus?: KitchenPrepStatus;
   notes: string;            // Special instructions
   adminNotes?: string;      // Internal admin notes
+  updatedAt?: string;
   invoiceGenerated: boolean;
 }
 
 export interface Invoice {
-  id: string;           // INV-0001
+  id: string;           // INV-0001 or INV-0001-R2
+  dbId?: string;        // Supabase UUID row ID
   orderId: string;
+  orderNumber?: string;
   generatedAt: string;
+  revisionNumber?: number;
+  totalAmount?: number;
+  paidAmount?: number;
+  balanceAmount?: number;
+  paymentStatus?: PaymentStatus;
+  paymentSnapshot?: OrderPayment[];
 }
 
 export interface AdminDish {

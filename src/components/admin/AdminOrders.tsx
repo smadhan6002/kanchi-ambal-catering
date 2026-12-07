@@ -20,20 +20,30 @@ import {
   ChefHat,
   Loader2,
 } from 'lucide-react';
-import {
-  orderService,
-  normalizeOrderPayments,
-  getOrderTotalPaid,
-  getOrderBalanceDue,
-  getOrderPaymentStatus,
-} from '../../services/orderService';
+import { orderService } from '../../services/orderService';
 import { invoiceService } from '../../services/invoiceService';
 import { kitchenSheetService } from '../../services/kitchenSheetService';
 import { generateInvoicePDF } from '../../utils/generateInvoicePDF';
+import {
+  calculateOrderPaymentSummary,
+  formatInrCurrency,
+  getOrderBalanceDue,
+  getOrderPaymentStatus,
+  getOrderTotalPaid,
+  getPaymentStatusLabel,
+  getValidOrderPayments,
+  PAYMENT_STATUS_BADGE_CLASSES,
+  PAYMENT_STATUS_OPTIONS,
+  roundCurrency,
+  SUPPORTED_PAYMENT_METHODS,
+  validatePaymentEntry,
+  validatePaymentStatusSelection,
+  type CanonicalPaymentStatus,
+} from '../../utils/paymentCalculations';
 import { AdminAddOrderModal } from './AdminAddOrderModal';
 import { KitchenOrderSheetModal } from './KitchenOrderSheetModal';
 import { useLanguage } from '../../context/LanguageContext';
-import type { Order, OrderStatus, OrderPayment, PaymentMethod, OrderSource, PaymentStatus } from '../../types/admin';
+import type { Order, OrderStatus, OrderPayment, PaymentMethod, OrderSource } from '../../types/admin';
 import { ta } from '../../locales/ta';
 
 const ORDER_STATUSES: OrderStatus[] = [
@@ -44,10 +54,6 @@ const ORDER_SOURCES: OrderSource[] = [
   'Phone Call', 'WhatsApp', 'Website', 'Direct / Walk-in', 'Other',
 ];
 
-const PAYMENT_METHODS: PaymentMethod[] = [
-  'Cash', 'UPI', 'Bank Transfer', 'Card', 'Cheque', 'Other',
-];
-
 const statusColor: Record<string, string> = {
   Pending: 'bg-yellow-100 text-yellow-800',
   Confirmed: 'bg-blue-100 text-blue-800',
@@ -55,15 +61,6 @@ const statusColor: Record<string, string> = {
   Ready: 'bg-cyan-100 text-cyan-800',
   Completed: 'bg-green-100 text-green-800',
   Cancelled: 'bg-red-100 text-red-800',
-};
-
-const payStatusColors: Record<string, string> = {
-  'Paid': 'bg-green-100 text-green-800',
-  'Fully Paid': 'bg-green-100 text-green-800',
-  'Partial': 'bg-amber-100 text-amber-800',
-  'Partially Paid': 'bg-amber-100 text-amber-800',
-  'Advance Paid': 'bg-blue-100 text-blue-800',
-  'Unpaid': 'bg-red-100 text-red-800',
 };
 
 const sourceBadgeStyles: Record<string, { bg: string; text: string; border: string }> = {
@@ -105,9 +102,12 @@ interface OrderDetailProps {
 }
 
 const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose, onUpdated, onOpenKitchenSheet }) => {
+  const { lang } = useLanguage();
+  const isTa = lang === 'ta';
+
   const [order, setOrder] = useState<Order>(initialOrder);
   const [totalAmt, setTotalAmt] = useState(String(initialOrder.totalAmount || ''));
-  const [payments, setPayments] = useState<OrderPayment[]>(normalizeOrderPayments(initialOrder));
+  const [payments, setPayments] = useState<OrderPayment[]>(getValidOrderPayments(initialOrder));
   const [notes, setNotes] = useState(initialOrder.notes || '');
   const [adminNotes, setAdminNotes] = useState(initialOrder.adminNotes || '');
   const [status, setStatus] = useState<OrderStatus>(initialOrder.status);
@@ -121,11 +121,14 @@ const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose,
 
   // Payment Add / Edit Modal state
   const [isPaymentModalOpen, setIsPaymentModalOpen] = useState(false);
+  const [paymentModalMode, setPaymentModalMode] = useState<'standard' | 'partial_status' | 'full_confirm'>('standard');
   const [editingPaymentId, setEditingPaymentId] = useState<string | null>(null);
   const [payAmountInput, setPayAmountInput] = useState('');
   const [payDateInput, setPayDateInput] = useState('');
   const [payMethodInput, setPayMethodInput] = useState<PaymentMethod>('UPI');
+  const [payRefInput, setPayRefInput] = useState('');
   const [payNoteInput, setPayNoteInput] = useState('');
+  const [fullPayConfirmed, setFullPayConfirmed] = useState(false);
   const [modalError, setModalError] = useState('');
 
   // Delete Payment Confirmation Modal state
@@ -133,10 +136,10 @@ const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose,
 
   function showToast(msg: string) {
     setToast(msg);
-    setTimeout(() => setToast(''), 2500);
+    setTimeout(() => setToast(''), 3000);
   }
 
-  // Fetch real-time fresh payments from Supabase when order is viewed
+  // Fetch authoritative payments from Supabase when order is opened
   useEffect(() => {
     let isMounted = true;
     async function loadFreshPayments() {
@@ -147,58 +150,122 @@ const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose,
         if (isMounted && Array.isArray(fresh)) {
           setPayments(fresh);
         }
-      } catch (err) {
+      } catch (err: any) {
         console.warn('Failed to load fresh payments from Supabase:', err);
+        if (isMounted) {
+          setPayError(
+            err?.message ||
+              (isTa
+                ? 'Supabase-இலிருந்து கட்டண விவரங்களை ஏற்ற முடியவில்லை.'
+                : 'Failed to load live payment records from Supabase.')
+          );
+        }
       } finally {
         if (isMounted) setLoadingPayments(false);
       }
     }
     loadFreshPayments();
-    return () => { isMounted = false; };
-  }, [initialOrder?.id]);
+    return () => {
+      isMounted = false;
+    };
+  }, [initialOrder?.id, isTa]);
 
-  // Automatic Dynamic Calculations
-  const total = parseFloat(totalAmt) || 0;
-  const currentTotalPaid = payments.reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
-  const currentBalanceDue = Math.max(0, total - currentTotalPaid);
-  const currentPayStatus: PaymentStatus =
-    currentTotalPaid <= 0 ? 'Unpaid' : currentTotalPaid >= total && total > 0 ? 'Paid' : 'Partial';
+  // Automatic Dynamic Calculations (single source of truth)
+  const total = roundCurrency(totalAmt === '' ? 0 : totalAmt);
+  const paymentSummary = calculateOrderPaymentSummary(total, payments);
+  const currentTotalPaid = paymentSummary.totalPaid;
+  const currentBalanceDue = paymentSummary.balanceDue;
+  const currentPayStatus: CanonicalPaymentStatus = paymentSummary.paymentStatus;
 
-  function openAddPaymentModal() {
+  const hasUnsavedChanges =
+    roundCurrency(total) !== roundCurrency(order.totalAmount) ||
+    status !== order.status ||
+    notes !== (order.notes || '') ||
+    adminNotes !== (order.adminNotes || '');
+
+  function openAddPaymentModal(mode: 'standard' | 'partial_status' | 'full_confirm' = 'standard') {
     setEditingPaymentId(null);
-    setPayAmountInput('');
+    setPaymentModalMode(mode);
+    setPayAmountInput(mode === 'full_confirm' && currentBalanceDue > 0 ? String(currentBalanceDue) : '');
     setPayDateInput(new Date().toISOString().split('T')[0]);
     setPayMethodInput('UPI');
-    setPayNoteInput('');
+    setPayRefInput('');
+    setPayNoteInput(mode === 'full_confirm' ? 'Final balance settlement' : '');
+    setFullPayConfirmed(false);
     setModalError('');
     setIsPaymentModalOpen(true);
   }
 
   function openEditPaymentModal(payment: OrderPayment) {
     setEditingPaymentId(payment.id);
+    setPaymentModalMode('standard');
     setPayAmountInput(String(payment.amount));
     setPayDateInput(payment.date || new Date().toISOString().split('T')[0]);
     setPayMethodInput((payment.method as PaymentMethod) || 'UPI');
+    setPayRefInput(payment.transactionRef || '');
     setPayNoteInput(payment.note || '');
+    setFullPayConfirmed(false);
     setModalError('');
     setIsPaymentModalOpen(true);
+  }
+
+  async function handlePaymentStatusDropdownChange(targetStatus: CanonicalPaymentStatus) {
+    setPayError('');
+    if (targetStatus === currentPayStatus) {
+      return;
+    }
+
+    const decision = validatePaymentStatusSelection(targetStatus, total, payments);
+    if (!decision.allowed) {
+      if (decision.action === 'open_partial_modal') {
+        openAddPaymentModal('partial_status');
+        return;
+      }
+      if (decision.action === 'open_full_payment_modal') {
+        openAddPaymentModal('full_confirm');
+        return;
+      }
+      setPayError((isTa ? decision.messageTa : decision.messageEn) || 'Invalid payment status selection.');
+      return;
+    }
+
+    try {
+      const updated = await orderService.syncOrderPaymentStatus(order.id, targetStatus, total);
+      setOrder(updated);
+      onUpdated();
+      showToast(isTa ? 'கட்டண நிலை ஒத்திசைக்கப்பட்டது.' : 'Payment status synchronized.');
+    } catch (err: any) {
+      setPayError(err?.message || 'Failed to synchronize payment status.');
+    }
   }
 
   async function handleSavePayment(e?: React.FormEvent) {
     if (e) e.preventDefault();
     setModalError('');
 
-    const amt = parseFloat(payAmountInput);
-    if (isNaN(amt) || amt <= 0) {
-      setModalError('Payment amount must be greater than ₹0.');
+    const amt = roundCurrency(payAmountInput);
+    const validation = validatePaymentEntry({
+      amount: amt,
+      date: payDateInput,
+      method: payMethodInput,
+      transactionRef: payRefInput,
+      note: payNoteInput,
+      totalAmount: total,
+      existingPayments: payments,
+      editingPaymentId,
+    });
+
+    if (!validation.valid) {
+      setModalError((isTa ? validation.errorTa : validation.errorEn) || 'Invalid payment details.');
       return;
     }
-    if (!payDateInput) {
-      setModalError('Please select a valid payment date.');
-      return;
-    }
-    if (!payMethodInput) {
-      setModalError('Please select a payment method.');
+
+    if (paymentModalMode === 'full_confirm' && !fullPayConfirmed) {
+      setModalError(
+        isTa
+          ? 'முழுத் தொகையும் பெறப்பட்டதை உறுதிப்படுத்தும் பெட்டியைத் தேர்ந்தெடுக்கவும்.'
+          : 'Please tick the confirmation box verifying that the remaining payment was actually received.'
+      );
       return;
     }
 
@@ -212,6 +279,7 @@ const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose,
             amount: amt,
             date: payDateInput,
             method: payMethodInput,
+            transactionRef: payRefInput.trim() || undefined,
             note: payNoteInput.trim() || undefined,
           },
           total
@@ -220,7 +288,7 @@ const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose,
         setPayments(result.payments);
         setIsPaymentModalOpen(false);
         onUpdated();
-        showToast('Payment updated successfully.');
+        showToast(isTa ? 'கட்டணம் வெற்றிகரமாக புதுப்பிக்கப்பட்டது.' : 'Payment updated successfully.');
       } else {
         const result = await orderService.addPayment(
           order.id,
@@ -228,6 +296,7 @@ const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose,
             amount: amt,
             date: payDateInput,
             method: payMethodInput,
+            transactionRef: payRefInput.trim() || undefined,
             note: payNoteInput.trim() || undefined,
           },
           total
@@ -236,7 +305,7 @@ const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose,
         setPayments(result.payments);
         setIsPaymentModalOpen(false);
         onUpdated();
-        showToast('Payment added successfully.');
+        showToast(isTa ? 'கட்டணம் வெற்றிகரமாக சேர்க்கப்பட்டது.' : 'Payment added successfully.');
       }
     } catch (err: any) {
       console.error('Save payment error:', err);
@@ -255,10 +324,11 @@ const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose,
       setPayments(result.payments);
       setDeletingPaymentId(null);
       onUpdated();
-      showToast('Payment deleted successfully.');
+      showToast(isTa ? 'கட்டணப் பதிவு நீக்கப்பட்டது.' : 'Payment deleted successfully.');
     } catch (err: any) {
       console.error('Delete payment error:', err);
-      showToast(err.message || 'Failed to delete payment from Supabase.');
+      setPayError(err.message || 'Failed to delete payment from Supabase.');
+      showToast(err.message || 'Failed to delete payment.');
     } finally {
       setIsDeletingPayment(false);
     }
@@ -266,8 +336,8 @@ const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose,
 
   async function handleSave() {
     setPayError('');
-    if (isNaN(total) || total < 0) {
-      setPayError('Total amount must be a positive number.');
+    if (isNaN(Number(totalAmt || 0)) || Number(totalAmt || 0) < 0) {
+      setPayError(isTa ? 'மொத்த தொகை ₹0 அல்லது அதற்கு மேல் இருக்க வேண்டும்.' : 'Total amount must be ₹0 or greater.');
       return;
     }
 
@@ -281,10 +351,11 @@ const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose,
       });
       if (updated) {
         setOrder(updated);
+        setTotalAmt(String(updated.totalAmount || ''));
         setPayments(updated.payments || payments);
       }
       onUpdated();
-      showToast('Order saved successfully.');
+      showToast(isTa ? 'ஆர்டர் விவரங்கள் சேமிக்கப்பட்டன.' : 'Order saved successfully.');
     } catch (err: any) {
       console.error('Save order error:', err);
       setPayError(err.message || 'Failed to save order to Supabase.');
@@ -294,18 +365,43 @@ const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose,
   }
 
   async function handleDownloadInvoice() {
+    setPayError('');
+    if (hasUnsavedChanges) {
+      const msg = isTa
+        ? 'பில் (Invoice PDF) உருவாக்கும் முன் மாற்றங்களைச் சேமிக்கவும்.'
+        : 'Please click "Save Changes" before generating the Invoice PDF.';
+      setPayError(msg);
+      showToast(msg);
+      return;
+    }
+
     setDownloadingInvoice(true);
     try {
-      const inv = await invoiceService.create(order.id);
-      await generateInvoicePDF(order, inv);
-      orderService.markInvoiceGenerated(order.id);
+      // Query authoritative fresh order & payments from Supabase before generating PDF
+      const { order: verifiedOrder } = await orderService.getFreshOrderWithPayments(order.id);
+      setOrder(verifiedOrder);
+      setPayments(verifiedOrder.payments || []);
+      setTotalAmt(String(verifiedOrder.totalAmount || ''));
+
+      const inv = await invoiceService.issueOrGetLatestInvoice(verifiedOrder);
+      await generateInvoicePDF(verifiedOrder, inv, lang);
       onUpdated();
-      showToast('Invoice generated and downloaded.');
-    } catch (err) {
+      showToast(
+        isTa
+          ? `பில் (${inv.id}) உருவாக்கப்பட்டு பதிவிறக்கப்பட்டது.`
+          : `Invoice ${inv.id} generated and downloaded.`
+      );
+    } catch (err: any) {
       console.error('Invoice PDF error:', err);
-      showToast('Failed to generate invoice PDF.');
+      const errMsg =
+        err?.message ||
+        (isTa
+          ? 'நேரடி கட்டணத் தகவல்களை உறுதிப்படுத்த முடியாததால் பில் உருவாக்கம் நிறுத்தப்பட்டது.'
+          : 'Failed to verify live payment data from Supabase. Invoice PDF generation aborted.');
+      setPayError(errMsg);
+      showToast(errMsg);
     } finally {
-      setTimeout(() => setDownloadingInvoice(false), 1000);
+      setTimeout(() => setDownloadingInvoice(false), 800);
     }
   }
 
@@ -536,37 +632,86 @@ const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose,
 
             {/* PAYMENT DETAILS - MULTIPLE SPLIT PAYMENTS SYSTEM */}
             <div className="border border-slate-200 rounded-xl p-4 sm:p-5 space-y-4">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <div>
-                  <h4 className="text-xs font-bold text-primary uppercase tracking-wider">Payment Details</h4>
-                  <p className="text-xs text-slate-500 mt-0.5">Record customer installment and advance payments</p>
+                  <h4 className="text-xs font-bold text-primary uppercase tracking-wider">
+                    {isTa ? 'கட்டண விவரங்கள்' : 'Payment Details'}
+                  </h4>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    {isTa
+                      ? 'வாடிக்கையாளர் முன்பணம் மற்றும் தவணைக் கட்டணங்களைப் பதிவு செய்க'
+                      : 'Record customer installment and advance payments'}
+                  </p>
                 </div>
-                <span
-                  className={`inline-flex px-2.5 py-1 rounded-full text-xs font-semibold ${payStatusColors[currentPayStatus]}`}
-                >
-                  {currentPayStatus}
-                </span>
+                <div className="flex items-center gap-2">
+                  {hasUnsavedChanges && (
+                    <span className="inline-flex px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-100 text-amber-800 border border-amber-200">
+                      {isTa ? 'சேமிக்கப்படாத மாற்றம்' : 'Unsaved changes'}
+                    </span>
+                  )}
+                  <span
+                    className={`inline-flex px-2.5 py-1 rounded-full text-xs font-semibold ${PAYMENT_STATUS_BADGE_CLASSES[currentPayStatus]}`}
+                    data-testid="order-payment-status-badge"
+                  >
+                    {getPaymentStatusLabel(currentPayStatus, lang)}
+                  </span>
+                </div>
               </div>
 
               {payError && (
-                <div className="bg-red-50 border border-red-200 text-red-700 rounded-lg px-3 py-2 text-xs flex items-center gap-2">
-                  <AlertTriangle size={14} className="flex-shrink-0" /> {payError}
+                <div
+                  role="alert"
+                  className="bg-red-50 border border-red-200 text-red-700 rounded-lg px-3 py-2 text-xs flex items-start gap-2"
+                >
+                  <AlertTriangle size={14} className="flex-shrink-0 mt-0.5" />
+                  <span>{payError}</span>
                 </div>
               )}
 
-              {/* Total Order Amount Input */}
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Total Amount (₹)</label>
-                <div className="relative">
-                  <IndianRupee size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
-                  <input
-                    type="number"
-                    min="0"
-                    value={totalAmt}
-                    onChange={(e) => setTotalAmt(e.target.value)}
-                    className="w-full pl-8 pr-4 py-2 border border-slate-300 rounded-lg text-sm font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-primary/40 bg-white"
-                    placeholder="0"
-                  />
+              {/* Total Order Amount & Payment Status Dropdown */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    {isTa ? 'மொத்த தொகை (₹)' : 'Total Amount (₹)'}
+                  </label>
+                  <div className="relative">
+                    <IndianRupee size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+                    <input
+                      type="number"
+                      min="0"
+                      value={totalAmt}
+                      onChange={(e) => {
+                        setTotalAmt(e.target.value);
+                        setPayError('');
+                      }}
+                      className="w-full pl-8 pr-4 py-2 border border-slate-300 rounded-lg text-sm font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-primary/40 bg-white"
+                      placeholder="0"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="order-payment-status-select"
+                    className="block text-xs font-medium text-slate-700 mb-1"
+                  >
+                    {isTa ? 'கட்டண நிலை' : 'Payment Status'}
+                  </label>
+                  <select
+                    id="order-payment-status-select"
+                    data-testid="payment-status-select"
+                    value={currentPayStatus}
+                    onChange={(e) =>
+                      handlePaymentStatusDropdownChange(e.target.value as CanonicalPaymentStatus)
+                    }
+                    className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-primary/40 bg-white cursor-pointer"
+                  >
+                    {PAYMENT_STATUS_OPTIONS.map((opt) => (
+                      <option key={opt} value={opt}>
+                        {isTa ? getPaymentStatusLabel(opt, 'ta') : opt}
+                      </option>
+                    ))}
+                  </select>
                 </div>
               </div>
 
@@ -574,26 +719,33 @@ const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose,
               <div className="pt-1">
                 <div className="flex items-center justify-between mb-3">
                   <h5 className="text-xs font-bold text-slate-700 uppercase tracking-wider">
-                    Payment History {payments.length > 0 && `(${payments.length})`}
+                    {isTa ? 'பணம் செலுத்திய விவரங்கள்' : 'Payment History'}{' '}
+                    {payments.length > 0 && `(${payments.length})`}
                   </h5>
                   <button
                     type="button"
-                    onClick={openAddPaymentModal}
+                    onClick={() => openAddPaymentModal('standard')}
                     className="inline-flex items-center gap-1.5 bg-primary hover:bg-primary/90 text-white text-xs font-medium px-3 py-1.5 rounded-lg shadow-sm transition-colors cursor-pointer"
                   >
                     <Plus size={14} />
-                    Add Payment
+                    {isTa ? 'கட்டணம் சேர்க்க' : 'Add Payment'}
                   </button>
                 </div>
 
                 {loadingPayments ? (
                   <div className="py-6 text-center text-xs text-slate-500 bg-slate-50 rounded-lg flex items-center justify-center gap-2">
                     <Loader2 size={16} className="animate-spin text-primary" />
-                    <span>Loading payment history from Supabase…</span>
+                    <span>
+                      {isTa
+                        ? 'Supabase-இலிருந்து கட்டண விவரங்கள் ஏற்றப்படுகின்றன…'
+                        : 'Loading payment history from Supabase…'}
+                    </span>
                   </div>
                 ) : payments.length === 0 ? (
                   <div className="py-6 text-center text-xs text-slate-400 bg-slate-50 rounded-lg border border-dashed border-slate-200">
-                    No payments recorded yet. Click "Add Payment" to record an advance.
+                    {isTa
+                      ? 'பணம் செலுத்திய பதிவுகள் இல்லை. முன்பணம் சேர்க்க "கட்டணம் சேர்க்க" என்பதைக் கிளிக் செய்க.'
+                      : 'No payments recorded yet. Click "Add Payment" to record an advance.'}
                   </div>
                 ) : (
                   <div className="space-y-2">
@@ -603,14 +755,19 @@ const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose,
                         className="flex items-center justify-between p-3 bg-slate-50 rounded-xl border border-slate-100 text-xs"
                       >
                         <div>
-                          <div className="flex items-center gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
                             <span className="font-bold text-slate-900 text-sm">
-                              ₹{Number(p.amount).toLocaleString('en-IN')}
+                              {formatInrCurrency(Number(p.amount))}
                             </span>
                             <span className="bg-white border border-slate-200 px-2 py-0.5 rounded text-slate-700 font-medium">
                               {p.method}
                             </span>
                             <span className="text-slate-400">{p.date}</span>
+                            {p.transactionRef && (
+                              <span className="bg-blue-50 text-blue-700 border border-blue-200 px-1.5 py-0.5 rounded font-mono text-[11px]">
+                                Ref: {p.transactionRef}
+                              </span>
+                            )}
                           </div>
                           {p.note && <p className="text-slate-500 mt-1 italic">{p.note}</p>}
                         </div>
@@ -618,16 +775,16 @@ const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose,
                           <button
                             type="button"
                             onClick={() => openEditPaymentModal(p)}
-                            className="p-1.5 text-slate-500 hover:text-primary rounded"
-                            title="Edit payment"
+                            className="p-1.5 text-slate-500 hover:text-primary rounded cursor-pointer"
+                            title={isTa ? 'கட்டணத்தைத் திருத்து' : 'Edit payment'}
                           >
                             <Pencil size={13} />
                           </button>
                           <button
                             type="button"
                             onClick={() => setDeletingPaymentId(p.id)}
-                            className="p-1.5 text-slate-400 hover:text-red-600 rounded"
-                            title="Delete payment"
+                            className="p-1.5 text-slate-400 hover:text-red-600 rounded cursor-pointer"
+                            title={isTa ? 'கட்டணத்தை நீக்கு' : 'Delete payment'}
                           >
                             <Trash2 size={13} />
                           </button>
@@ -641,21 +798,27 @@ const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose,
               {/* Dynamic Summary Box */}
               <div className="bg-slate-50 rounded-xl p-3.5 space-y-2 border border-slate-100">
                 <div className="flex justify-between items-center text-slate-600 text-xs">
-                  <span>Total Amount:</span>
-                  <span className="font-bold text-sm text-slate-900">₹{total.toLocaleString('en-IN')}</span>
+                  <span>{isTa ? 'மொத்த தொகை:' : 'Total Amount:'}</span>
+                  <span className="font-bold text-sm text-slate-900">{formatInrCurrency(total)}</span>
                 </div>
                 <div className="flex justify-between items-center text-slate-600 text-xs">
-                  <span>Total Paid:</span>
-                  <span className="font-bold text-sm text-green-700">₹{currentTotalPaid.toLocaleString('en-IN')}</span>
+                  <span>{isTa ? 'செலுத்திய தொகை:' : 'Total Paid:'}</span>
+                  <span className="font-bold text-sm text-green-700">
+                    {formatInrCurrency(currentTotalPaid)}
+                  </span>
                 </div>
                 <div className="flex justify-between items-center text-slate-600 text-xs">
-                  <span>Balance Due:</span>
-                  <span className="font-bold text-sm text-slate-900">₹{currentBalanceDue.toLocaleString('en-IN')}</span>
+                  <span>{isTa ? 'மீதமுள்ள தொகை:' : 'Balance Due:'}</span>
+                  <span className="font-bold text-sm text-slate-900">
+                    {formatInrCurrency(currentBalanceDue)}
+                  </span>
                 </div>
                 <div className="flex justify-between items-center text-slate-600 text-xs pt-2 border-t border-slate-200">
-                  <span>Status:</span>
-                  <span className={`inline-flex px-2 py-0.5 rounded-full text-xs font-semibold ${payStatusColors[currentPayStatus]}`}>
-                    {currentPayStatus}
+                  <span>{isTa ? 'கட்டண நிலை:' : 'Payment Status:'}</span>
+                  <span
+                    className={`inline-flex px-2 py-0.5 rounded-full text-xs font-semibold ${PAYMENT_STATUS_BADGE_CLASSES[currentPayStatus]}`}
+                  >
+                    {getPaymentStatusLabel(currentPayStatus, lang)}
                   </span>
                 </div>
               </div>
@@ -729,7 +892,21 @@ const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose,
           <div className="relative bg-white rounded-2xl shadow-2xl w-full max-w-md p-6 overflow-hidden z-10">
             <div className="flex items-center justify-between mb-4 border-b border-slate-100 pb-3">
               <h3 className="font-bold text-slate-900 text-base">
-                {editingPaymentId ? 'Edit Payment' : 'Add Payment'}
+                {editingPaymentId
+                  ? isTa
+                    ? 'கட்டணத்தைத் திருத்து'
+                    : 'Edit Payment'
+                  : paymentModalMode === 'full_confirm'
+                  ? isTa
+                    ? 'முழுத் தொகை செலுத்துதலை உறுதி செய்க'
+                    : 'Confirm Full Payment Settlement'
+                  : paymentModalMode === 'partial_status'
+                  ? isTa
+                    ? 'முன்பணம் / பகுதித் தொகை சேர்க்க'
+                    : 'Record Advance / Partial Payment'
+                  : isTa
+                  ? 'புதிய கட்டணம் சேர்க்க'
+                  : 'Add Payment'}
               </h3>
               <button
                 onClick={() => setIsPaymentModalOpen(false)}
@@ -738,6 +915,29 @@ const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose,
                 <X size={18} />
               </button>
             </div>
+
+            {paymentModalMode === 'full_confirm' && (
+              <div className="mb-4 bg-green-50 border border-green-200 text-green-800 rounded-lg p-3 text-xs space-y-1">
+                <p className="font-semibold">
+                  {isTa
+                    ? `மீதமுள்ள ${formatInrCurrency(currentBalanceDue)} தொகையை உறுதிப்படுத்திப் பதிவு செய்யவும்:`
+                    : `Remaining balance due: ${formatInrCurrency(currentBalanceDue)}`}
+                </p>
+                <p>
+                  {isTa
+                    ? 'பணம் உண்மையில் பெறப்பட்டதை உறுதிசெய்த பிறகே ஆர்டர் "முழுத் தொகையும் செலுத்தப்பட்டது" என மாறும்.'
+                    : 'Status changes to Paid only after you confirm receipt of the actual payment.'}
+                </p>
+              </div>
+            )}
+
+            {paymentModalMode === 'partial_status' && (
+              <div className="mb-4 bg-orange-50 border border-orange-200 text-orange-800 rounded-lg p-3 text-xs">
+                {isTa
+                  ? `ஆர்டரின் மொத்தத் தொகை ${formatInrCurrency(total)} ஆகும். பகுதித் தொகையாக மாற்ற முன்பணம் அல்லது தவணைத் தொகையை உள்ளிடவும்.`
+                  : `Enter the actual advance or installment received (less than ${formatInrCurrency(total)}) to mark as Partially Paid.`}
+              </div>
+            )}
 
             {modalError && (
               <div className="mb-4 bg-red-50 border border-red-200 text-red-700 rounded-lg p-3 text-xs flex items-center gap-2">
@@ -748,27 +948,41 @@ const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose,
 
             <form onSubmit={handleSavePayment} className="space-y-4">
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Payment Amount (₹) *</label>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  {isTa ? 'கட்டணத் தொகை (₹) *' : 'Payment Amount (₹) *'}
+                </label>
                 <div className="relative">
                   <IndianRupee size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
                   <input
                     type="number"
-                    min="1"
-                    step="1"
+                    min="0.01"
+                    step="0.01"
                     autoFocus
                     value={payAmountInput}
                     onChange={(e) => setPayAmountInput(e.target.value)}
-                    placeholder="e.g. 10000"
+                    placeholder="e.g. 2000"
                     className="w-full pl-8 pr-4 py-2 border border-slate-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/40 font-semibold"
                   />
                 </div>
                 <p className="text-[11px] text-slate-500 mt-1">
-                  Remaining balance allowed: <strong>₹{currentBalanceDue.toLocaleString('en-IN')}</strong>
+                  {isTa ? 'அதிகபட்ச நிலுவை: ' : 'Remaining balance allowed: '}
+                  <strong>
+                    {formatInrCurrency(
+                      editingPaymentId
+                        ? roundCurrency(
+                            currentBalanceDue +
+                              (payments.find((p) => p.id === editingPaymentId)?.amount || 0)
+                          )
+                        : currentBalanceDue
+                    )}
+                  </strong>
                 </p>
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Payment Date *</label>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  {isTa ? 'கட்டணத் தேதி *' : 'Payment Date *'}
+                </label>
                 <input
                   type="date"
                   value={payDateInput}
@@ -778,37 +992,75 @@ const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose,
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Payment Method *</label>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  {isTa ? 'கட்டண முறை *' : 'Payment Method *'}
+                </label>
                 <select
                   value={payMethodInput}
                   onChange={(e) => setPayMethodInput(e.target.value as PaymentMethod)}
                   className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/40 bg-white"
                 >
-                  {PAYMENT_METHODS.map((method) => (
-                    <option key={method} value={method}>{method}</option>
+                  {(payMethodInput && !SUPPORTED_PAYMENT_METHODS.includes(payMethodInput)
+                    ? [...SUPPORTED_PAYMENT_METHODS, payMethodInput]
+                    : SUPPORTED_PAYMENT_METHODS
+                  ).map((method) => (
+                    <option key={method} value={method}>
+                      {method}
+                    </option>
                   ))}
                 </select>
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Payment Note (Optional)</label>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  {isTa ? 'பரிவர்த்தனை எண் / குறிப்பு எண் (விருப்பம்)' : 'Transaction Reference (Optional)'}
+                </label>
+                <input
+                  type="text"
+                  value={payRefInput}
+                  onChange={(e) => setPayRefInput(e.target.value)}
+                  placeholder="e.g. UPI UTR #412398 / Receipt #102"
+                  className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/40"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  {isTa ? 'கட்டணக் குறிப்பு (விருப்பம்)' : 'Payment Note (Optional)'}
+                </label>
                 <input
                   type="text"
                   value={payNoteInput}
                   onChange={(e) => setPayNoteInput(e.target.value)}
-                  placeholder="e.g. Advance payment, installment 2, cheque #1234"
+                  placeholder="e.g. Advance payment, installment 2"
                   className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/40"
                 />
               </div>
+
+              {paymentModalMode === 'full_confirm' && (
+                <label className="flex items-start gap-2 p-2.5 rounded-lg bg-slate-50 border border-slate-200 cursor-pointer text-xs text-slate-700">
+                  <input
+                    type="checkbox"
+                    checked={fullPayConfirmed}
+                    onChange={(e) => setFullPayConfirmed(e.target.checked)}
+                    className="mt-0.5 rounded border-slate-300 text-primary focus:ring-primary"
+                  />
+                  <span>
+                    {isTa
+                      ? 'வாடிக்கையாளரிடமிருந்து இந்த முழு மீதத் தொகையும் பெறப்பட்டதை உறுதிப்படுத்துகிறேன்.'
+                      : 'I confirm this remaining balance payment has actually been received from the customer.'}
+                  </span>
+                </label>
+              )}
 
               <div className="flex gap-3 pt-2">
                 <button
                   type="button"
                   onClick={() => setIsPaymentModalOpen(false)}
                   disabled={isSubmittingPayment}
-                  className="flex-1 py-2.5 border border-slate-300 rounded-xl text-sm font-medium text-slate-700 hover:bg-slate-50 transition-colors disabled:opacity-50"
+                  className="flex-1 py-2.5 border border-slate-300 rounded-xl text-sm font-medium text-slate-700 hover:bg-slate-50 transition-colors disabled:opacity-50 cursor-pointer"
                 >
-                  Cancel
+                  {isTa ? 'ரத்து செய்' : 'Cancel'}
                 </button>
                 <button
                   type="submit"
@@ -818,10 +1070,22 @@ const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose,
                   {isSubmittingPayment ? (
                     <>
                       <Loader2 size={15} className="animate-spin" />
-                      <span>Saving to Supabase…</span>
+                      <span>{isTa ? 'சேமிக்கிறது…' : 'Saving to Supabase…'}</span>
                     </>
                   ) : (
-                    <span>{editingPaymentId ? 'Update Payment' : 'Add Payment'}</span>
+                    <span>
+                      {editingPaymentId
+                        ? isTa
+                          ? 'கட்டணத்தை புதுப்பிக்க'
+                          : 'Update Payment'
+                        : paymentModalMode === 'full_confirm'
+                        ? isTa
+                          ? 'உறுதி செய்து Paid என சேமி'
+                          : 'Confirm & Save Payment'
+                        : isTa
+                        ? 'கட்டணத்தை சேமி'
+                        : 'Add Payment'}
+                    </span>
                   )}
                 </button>
               </div>
@@ -1106,9 +1370,11 @@ export const AdminOrders: React.FC<AdminOrdersProps> = ({ onOpenKitchenSheet: _o
                             <span className="font-normal text-slate-400">/ ₹{order.totalAmount.toLocaleString('en-IN')}</span>
                           </p>
                           <div className="flex items-center gap-1.5 mt-0.5 text-xs">
-                            <span className="text-slate-500">Bal: ₹{balance.toLocaleString('en-IN')}</span>
-                            <span className={`inline-flex px-1.5 py-0.2 rounded-full text-[10px] font-semibold ${payStatusColors[pStatus]}`}>
-                              {pStatus}
+                            <span className="text-slate-500">Bal: {formatInrCurrency(balance)}</span>
+                            <span
+                              className={`inline-flex px-1.5 py-0.2 rounded-full text-[10px] font-semibold ${PAYMENT_STATUS_BADGE_CLASSES[pStatus]}`}
+                            >
+                              {getPaymentStatusLabel(pStatus, lang)}
                             </span>
                           </div>
                         </td>
@@ -1220,8 +1486,13 @@ export const AdminOrders: React.FC<AdminOrdersProps> = ({ onOpenKitchenSheet: _o
                         </p>
                         <p>
                           <span className="font-semibold text-slate-700">Payment:</span>{' '}
-                          <strong className="text-slate-900">₹{paid.toLocaleString('en-IN')}</strong> / ₹{order.totalAmount.toLocaleString('en-IN')}{' '}
-                          <span className="text-[11px] font-semibold text-slate-500">({pStatus})</span>
+                          <strong className="text-slate-900">{formatInrCurrency(paid)}</strong> /{' '}
+                          {formatInrCurrency(order.totalAmount)}{' '}
+                          <span
+                            className={`inline-flex px-1.5 py-0.2 rounded-full text-[10px] font-semibold ${PAYMENT_STATUS_BADGE_CLASSES[pStatus]}`}
+                          >
+                            {getPaymentStatusLabel(pStatus, lang)}
+                          </span>
                         </p>
                         <p>
                           <span className="font-semibold text-slate-700">Balance Due:</span>{' '}

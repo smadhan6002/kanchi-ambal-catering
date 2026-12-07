@@ -309,13 +309,19 @@ export function renderDocumentHeader(options: DocumentHeaderOptions): number {
 
   // Badge Status / Date Line
   if (statusOrDateLabel) {
-    ctx.fillStyle = BRAND_COLORS.textBody;
-    ctx.font = 'bold 11px "Inter", "Noto Sans Tamil", sans-serif';
-    ctx.textAlign = 'center';
-    const statusText = statusOrDateLabel.length > 28
-      ? statusOrDateLabel.substring(0, 26) + '…'
-      : statusOrDateLabel;
-    ctx.fillText(statusText, badgeX + badgeW / 2, badgeY + 92);
+    drawFittedText(
+      ctx,
+      statusOrDateLabel,
+      badgeX + badgeW / 2,
+      badgeY + 92,
+      badgeW - 14,
+      11,
+      8.5,
+      '"Inter", "Noto Sans Tamil", sans-serif',
+      'bold',
+      BRAND_COLORS.textBody,
+      'center'
+    );
   }
 
   // 3. Left-Side Branding Section (Strictly bounded to textMaxW)

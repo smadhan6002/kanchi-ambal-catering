@@ -8,11 +8,9 @@ import type { Order, Invoice } from '../types/admin';
 import { siteConfig, getBusinessName } from '../config/site';
 import logoImg from '../assets/LOGO.png';
 import {
-  normalizeOrderPayments,
-  getOrderTotalPaid,
-  getOrderBalanceDue,
-  getOrderPaymentStatus,
-} from '../services/orderService';
+  calculateOrderPaymentSummary,
+  getPaymentStatusLabel,
+} from './paymentCalculations';
 import {
   renderDocumentHeader,
   renderCompactDocumentHeader,
@@ -58,15 +56,21 @@ export async function generateInvoicePDF(
   const PAGE_WIDTH = PAGE_GEOMETRY.PAGE_WIDTH;
   const PAGE_HEIGHT = PAGE_GEOMETRY.PAGE_HEIGHT;
 
-  const payments = normalizeOrderPayments(order);
-  const totalPaid = getOrderTotalPaid(order);
-  const balanceDue = getOrderBalanceDue(order);
-  const paymentStatus = getOrderPaymentStatus(order).toUpperCase();
+  const summary = calculateOrderPaymentSummary(order.totalAmount, order.payments);
+  const payments = summary.payments;
+  const totalPaid = summary.totalPaid;
+  const balanceDue = summary.balanceDue;
+  const paymentStatusCanonical = summary.paymentStatus;
+  const paymentStatusDisplay = isTa
+    ? getPaymentStatusLabel(paymentStatusCanonical, 'ta')
+    : paymentStatusCanonical.toUpperCase();
+  const displayOrderId = order.orderNumber || order.id;
 
-  // Dynamic layout calculations
+  // Dynamic layout calculations (account for at least 1 payment history line when empty)
   const rowH = 38;
   const maxTableY = 1640;
-  const summaryH = 14 + payments.length * 24 + 130;
+  const paymentHistoryRows = Math.max(1, payments.length);
+  const summaryH = 14 + (3 + paymentHistoryRows) * 24 + 135;
 
   const p1StartY = 48 + 140 + 16 + 124 + 18 + 36; // 382
   const p1CapWithSummary = Math.max(8, Math.floor((maxTableY - summaryH - p1StartY) / rowH));
@@ -143,10 +147,12 @@ export async function generateInvoicePDF(
     tblSno: isTa ? 'வ.எண்' : 'S.No.',
     tblDish: isTa ? 'உணவு வகை / பதார்த்தம்' : 'Food Item / Dish Name',
     tblCat: isTa ? 'வகை (Category)' : 'Category',
-    summaryTitle: isTa ? 'கட்டண விவரங்கள் (PAYMENT SUMMARY)' : 'PAYMENT SUMMARY',
-    totalAmt: isTa ? 'மொத்த கட்டணம் (Total Amount):' : 'Total Amount:',
-    totalPaid: isTa ? 'செலுத்தப்பட்ட தொகை (Total Paid):' : 'Total Paid:',
-    balanceDue: isTa ? 'மீதமுள்ள தொகை (Balance Due):' : 'Balance Due:',
+    summaryTitle: isTa ? 'பணம் செலுத்திய விவரங்கள் & கட்டண சுருக்கம்' : 'PAYMENT SUMMARY & HISTORY',
+    totalAmt: isTa ? 'மொத்த தொகை:' : 'Total Amount:',
+    totalPaid: isTa ? 'செலுத்திய தொகை:' : 'Total Paid:',
+    balanceDue: isTa ? 'மீதமுள்ள தொகை:' : 'Balance Due:',
+    noPayments: isTa ? 'பணம் செலுத்திய விவரங்கள்:' : 'Payment History:',
+    noPaymentsVal: isTa ? 'பதிவுகள் இல்லை' : 'No payments recorded',
     notesTitle: isTa ? 'குறிப்புகள் (Customer Notes):' : 'Special Instructions / Notes:',
     thankYou: isTa
       ? 'காஞ்சி அம்பாள் கேட்டரிங் சேவையைத் தேர்ந்தெடுத்தமைக்கு நன்றி! சுபநிகழ்ச்சி இனிதே அமைய வாழ்த்துகிறோம்.'
@@ -183,7 +189,7 @@ export async function generateInvoicePDF(
         subtitle: L.subtitle,
         badgeType: L.badgeType,
         docNumber: invoice.id,
-        statusOrDateLabel: `${formatDate(invoice.generatedAt, isTa)} • ${paymentStatus}`,
+        statusOrDateLabel: `${formatDate(invoice.generatedAt, isTa)} • ${paymentStatusDisplay}`,
         contactText: `Ph: +91 ${siteConfig.whatsappNumber}  •  Kanchipuram, Tamil Nadu`,
       });
 
@@ -255,7 +261,7 @@ export async function generateInvoicePDF(
       ctx.fillText(L.orderNo, rightX + 14, dy);
       ctx.font = 'bold 13px "Inter", sans-serif';
       ctx.fillStyle = BRAND_COLORS.primary;
-      ctx.fillText(order.id, rightX + 160, dy);
+      ctx.fillText(displayOrderId, rightX + 160, dy);
 
       dy += 24;
       ctx.font = 'bold 12px "Noto Sans Tamil", "Inter", sans-serif';
@@ -419,16 +425,21 @@ export async function generateInvoicePDF(
 
       // Right Box: Financials Card
       const payRows: [string, string, boolean][] = [
-        [L.totalAmt, formatInr(order.totalAmount), true],
+        [L.totalAmt, formatInr(summary.totalAmount), true],
       ];
 
-      payments.forEach((p, idx) => {
-        const dStr = p.date ? formatDate(p.date, isTa) : '';
-        const payLabel = isTa
-          ? `முன்பணம் #${idx + 1} (${p.method}${dStr ? ' · ' + dStr : ''}):`
-          : `Payment #${idx + 1} (${p.method}${dStr ? ' · ' + dStr : ''}):`;
-        payRows.push([payLabel, formatInr(p.amount), false]);
-      });
+      if (payments.length === 0) {
+        payRows.push([L.noPayments, L.noPaymentsVal, false]);
+      } else {
+        payments.forEach((p, idx) => {
+          const dStr = p.date ? formatDate(p.date, isTa) : '';
+          const refStr = p.transactionRef ? ` · ${p.transactionRef}` : '';
+          const payLabel = isTa
+            ? `தவணை #${idx + 1} (${p.method}${dStr ? ' · ' + dStr : ''}${refStr}):`
+            : `Payment #${idx + 1} (${p.method}${dStr ? ' · ' + dStr : ''}${refStr}):`;
+          payRows.push([payLabel, formatInr(p.amount), false]);
+        });
+      }
 
       payRows.push([L.totalPaid, formatInr(totalPaid), true]);
       payRows.push([L.balanceDue, formatInr(balanceDue), true]);
@@ -455,11 +466,21 @@ export async function generateInvoicePDF(
 
       let py = y + 54;
       for (const [label, val, isBold] of payRows) {
-        ctx.fillStyle = isBold ? BRAND_COLORS.textDark : BRAND_COLORS.textBody;
-        ctx.font = isBold ? 'bold 12px "Noto Sans Tamil", "Inter", sans-serif' : '11.5px "Noto Sans Tamil", "Inter", sans-serif';
-        ctx.fillText(label, summaryCardX + 18, py);
+        drawFittedText(
+          ctx,
+          label,
+          summaryCardX + 18,
+          py,
+          summaryCardW - 145,
+          isBold ? 12 : 11.5,
+          9.5,
+          '"Noto Sans Tamil", "Inter", sans-serif',
+          isBold ? 'bold' : 'normal',
+          isBold ? BRAND_COLORS.textDark : BRAND_COLORS.textBody,
+          'left'
+        );
 
-        ctx.font = isBold ? 'bold 13px "Inter", sans-serif' : '12px "Inter", sans-serif';
+        ctx.font = isBold ? 'bold 13px "Noto Sans Tamil", "Inter", sans-serif' : '12px "Noto Sans Tamil", "Inter", sans-serif';
         ctx.fillStyle = isBold ? BRAND_COLORS.primary : BRAND_COLORS.textDark;
         ctx.textAlign = 'right';
         ctx.fillText(val, summaryCardX + summaryCardW - 18, py);
@@ -475,18 +496,31 @@ export async function generateInvoicePDF(
         py += 24;
       }
 
-      // Status Pill
-      const isSettled = balanceDue <= 0 && order.totalAmount > 0;
-      const statusBg = isSettled ? '#16A34A' : totalPaid > 0 ? '#EA580C' : '#DC2626';
+      // Status Pill (Strict Red / Orange / Green matching Unpaid / Partially Paid / Paid)
+      const statusBg =
+        paymentStatusCanonical === 'Paid'
+          ? '#16A34A'
+          : paymentStatusCanonical === 'Partially Paid'
+          ? '#EA580C'
+          : '#DC2626';
       ctx.fillStyle = statusBg;
-      roundRect(ctx, summaryCardX + 18, py + 2, summaryCardW - 36, 24, 6);
+      roundRect(ctx, summaryCardX + 18, py + 2, summaryCardW - 36, 26, 6);
       ctx.fill();
 
-      ctx.fillStyle = '#FFFFFF';
-      ctx.font = 'bold 12px "Inter", sans-serif';
-      ctx.textAlign = 'center';
-      ctx.fillText(`STATUS: ${paymentStatus}`, summaryCardX + summaryCardW / 2, py + 18);
-      ctx.textAlign = 'left';
+      const badgeLabel = isTa ? `நிலை: ${paymentStatusDisplay}` : `STATUS: ${paymentStatusDisplay}`;
+      drawFittedText(
+        ctx,
+        badgeLabel,
+        summaryCardX + summaryCardW / 2,
+        py + 19,
+        summaryCardW - 48,
+        12,
+        9.5,
+        '"Noto Sans Tamil", "Inter", sans-serif',
+        'bold',
+        '#FFFFFF',
+        'center'
+      );
     }
 
     // ─── FOOTER ON EVERY PAGE ─────────────────────────────────
@@ -509,6 +543,6 @@ export async function generateInvoicePDF(
     pdf.addImage(pageDataUrl, 'JPEG', 0, 0, 210, 297, undefined, 'FAST');
   }
 
-  // Exact download filename
-  pdf.save(`Kanchi-Ambal-Invoice-${invoice.id}.pdf`);
+  // Exact download filename using human-friendly Order Number + Invoice Number
+  pdf.save(`Kanchi-Ambal-Invoice-${displayOrderId}-${invoice.id}.pdf`);
 }

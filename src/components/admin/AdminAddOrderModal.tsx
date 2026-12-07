@@ -16,6 +16,13 @@ import { orderService } from '../../services/orderService';
 import { customerService } from '../../services/customerService';
 import { getDishUnitConfig, MEASUREMENT_UNITS } from '../../data/units';
 import { useLanguage } from '../../context/LanguageContext';
+import {
+  calculateOrderPaymentSummary,
+  getPaymentStatusLabel,
+  PAYMENT_STATUS_BADGE_CLASSES,
+  roundCurrency,
+  SUPPORTED_PAYMENT_METHODS,
+} from '../../utils/paymentCalculations';
 import type { Order, OrderStatus, OrderSource, PaymentMethod, OrderPayment } from '../../types/admin';
 
 interface SelectedOrderItem {
@@ -58,14 +65,7 @@ const ORDER_STATUSES: OrderStatus[] = [
   'Cancelled',
 ];
 
-const PAYMENT_METHODS: PaymentMethod[] = [
-  'UPI',
-  'Cash',
-  'Bank Transfer',
-  'Card',
-  'Cheque',
-  'Other',
-];
+const PAYMENT_METHODS: PaymentMethod[] = SUPPORTED_PAYMENT_METHODS;
 
 export const AdminAddOrderModal: React.FC<AdminAddOrderModalProps> = ({
   isOpen,
@@ -212,15 +212,15 @@ export const AdminAddOrderModal: React.FC<AdminAddOrderModalProps> = ({
   }
 
   // Payment calculations
-  const totalAmount = parseFloat(totalAmountInput) || 0;
-  const advanceAmount = parseFloat(advanceAmountInput) || 0;
-  const balanceDue = Math.max(0, totalAmount - advanceAmount);
-  const paymentStatus: 'Unpaid' | 'Partially Paid' | 'Paid' =
-    advanceAmount <= 0
-      ? 'Unpaid'
-      : advanceAmount >= totalAmount && totalAmount > 0
-      ? 'Paid'
-      : 'Partially Paid';
+  const totalAmount = roundCurrency(totalAmountInput);
+  const advanceAmount = roundCurrency(advanceAmountInput);
+  const previewPayments: OrderPayment[] =
+    advanceAmount > 0
+      ? [{ id: 'preview-adv', amount: advanceAmount, date: orderDate, method: advanceMethod }]
+      : [];
+  const paymentSummary = calculateOrderPaymentSummary(totalAmount, previewPayments);
+  const balanceDue = paymentSummary.balanceDue;
+  const paymentStatus = paymentSummary.paymentStatus;
 
   function validate(): boolean {
     const errs: Record<string, string> = {};
@@ -258,10 +258,10 @@ export const AdminAddOrderModal: React.FC<AdminAddOrderModalProps> = ({
       errs.totalAmount = isTa ? 'மொத்தத் தொகை 0 அல்லது அதற்கு மேல் இருக்க வேண்டும்' : 'Total amount cannot be negative.';
     }
 
-    if (advanceAmount < 0 || (totalAmount > 0 && advanceAmount > totalAmount)) {
+    if (advanceAmount < 0 || (advanceAmount > 0 && (totalAmount <= 0 || advanceAmount > totalAmount))) {
       errs.advanceAmount = isTa
-        ? 'முன்பணம் மொத்த தொகையை விட அதிகமாக இருக்க முடியாது'
-        : 'Advance payment cannot exceed the total amount.';
+        ? 'முன்பணம் ₹0-க்கு மேல் மொத்த தொகைக்குள் இருக்க வேண்டும்'
+        : 'Advance payment cannot exceed the total amount (and Total Amount must be > ₹0).';
     }
 
     setErrors(errs);
@@ -934,15 +934,9 @@ export const AdminAddOrderModal: React.FC<AdminAddOrderModalProps> = ({
               <div className="flex items-center gap-2">
                 <span className="text-xs text-slate-500">{isTa ? 'கட்டண நிலை:' : 'Payment Status:'}</span>
                 <span
-                  className={`px-3 py-1 rounded-full text-xs font-bold ${
-                    paymentStatus === 'Paid'
-                      ? 'bg-green-100 text-green-800'
-                      : paymentStatus === 'Partially Paid'
-                      ? 'bg-amber-100 text-amber-800'
-                      : 'bg-red-100 text-red-800'
-                  }`}
+                  className={`px-3 py-1 rounded-full text-xs font-bold ${PAYMENT_STATUS_BADGE_CLASSES[paymentStatus]}`}
                 >
-                  {paymentStatus}
+                  {getPaymentStatusLabel(paymentStatus, lang)}
                 </span>
               </div>
             </div>

@@ -10,7 +10,8 @@ import {
   Boxes,
   UserCheck,
 } from 'lucide-react';
-import { orderService, getOrderTotalPaid, getOrderBalanceDue } from '../../services/orderService';
+import { orderService, getOrderTotalPaid, getOrderBalanceDue, getOrderPaymentStatus } from '../../services/orderService';
+import { getPaymentStatusLabel, PAYMENT_STATUS_BADGE_CLASSES } from '../../utils/paymentCalculations';
 import { customerService } from '../../services/customerService';
 import { useLanguage } from '../../context/LanguageContext';
 import type { Order } from '../../types/admin';
@@ -246,28 +247,41 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onNavigate }) =>
                   <th className="px-5 py-3 text-left font-medium">Order ID</th>
                   <th className="px-5 py-3 text-left font-medium">Customer</th>
                   <th className="px-5 py-3 text-left font-medium hidden sm:table-cell">Delivery Date</th>
+                  <th className="px-5 py-3 text-left font-medium">Payment</th>
                   <th className="px-5 py-3 text-left font-medium">Status</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {recentOrders.map((order) => (
-                  <tr key={order.id} className="hover:bg-slate-50">
-                    <td className="px-5 py-3 font-mono font-bold text-primary">{order.id}</td>
-                    <td className="px-5 py-3 font-semibold text-slate-900">{order.customerName}</td>
-                    <td className="px-5 py-3 text-slate-600 hidden sm:table-cell">
-                      {order.orderDate}
-                    </td>
-                    <td className="px-5 py-3">
-                      <span
-                        className={`inline-flex px-2 py-0.5 rounded-full text-xs font-medium ${
-                          statusColor[order.status] ?? 'bg-slate-100 text-slate-700'
-                        }`}
-                      >
-                        {order.status}
-                      </span>
-                    </td>
-                  </tr>
-                ))}
+                {recentOrders.map((order) => {
+                  const pStatus = getOrderPaymentStatus(order);
+                  return (
+                    <tr key={order.id} className="hover:bg-slate-50">
+                      <td className="px-5 py-3 font-mono font-bold text-primary">
+                        {order.orderNumber || order.id}
+                      </td>
+                      <td className="px-5 py-3 font-semibold text-slate-900">{order.customerName}</td>
+                      <td className="px-5 py-3 text-slate-600 hidden sm:table-cell">
+                        {order.orderDate}
+                      </td>
+                      <td className="px-5 py-3">
+                        <span
+                          className={`inline-flex px-2 py-0.5 rounded-full text-xs font-semibold ${PAYMENT_STATUS_BADGE_CLASSES[pStatus]}`}
+                        >
+                          {getPaymentStatusLabel(pStatus, lang)}
+                        </span>
+                      </td>
+                      <td className="px-5 py-3">
+                        <span
+                          className={`inline-flex px-2 py-0.5 rounded-full text-xs font-medium ${
+                            statusColor[order.status] ?? 'bg-slate-100 text-slate-700'
+                          }`}
+                        >
+                          {order.status}
+                        </span>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>

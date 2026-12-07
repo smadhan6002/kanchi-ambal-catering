@@ -6,6 +6,7 @@
  */
 import { supabase, isSupabaseConfigured } from '../lib/supabase';
 import type { Customer, Order } from '../types/admin';
+import { calculateOrderPaymentSummary } from '../utils/paymentCalculations';
 import type { CustomerLead } from '../types/lead';
 import type { InventoryItem, InventoryCategory, InventoryDocument } from '../types/inventory';
 import type { RentalItem, RentalCategory, RentalDocument } from '../types/rental';
@@ -161,6 +162,7 @@ export const migrationService = {
 
         const packedNotes = `[Address: ${o.eventAddress || 'Not specified'}] [Event: ${o.eventType || 'Catering'}] [Source: ${o.orderSource || 'Website'}] ${o.notes || ''}`.trim();
 
+        const paySummary = calculateOrderPaymentSummary(o.totalAmount, o.payments);
         const basePayload = {
           id: orderUuid,
           order_number: targetNum,
@@ -168,11 +170,12 @@ export const migrationService = {
           phone: o.mobile,
           delivery_date: o.orderDate,
           order_status: o.status || 'Pending',
-          advance_amount: o.advanceAmount || 0,
-          balance_amount: o.balancePaid || 0,
-          total_amount: o.totalAmount || 0,
+          advance_amount: paySummary.totalPaid,
+          balance_amount: paySummary.balanceDue,
+          total_amount: paySummary.totalAmount,
           guest_count: o.guestCount,
           notes: packedNotes,
+          payment_status: paySummary.paymentStatus,
         };
 
         const { error: ordErr } = await supabase.from('orders').insert(basePayload);

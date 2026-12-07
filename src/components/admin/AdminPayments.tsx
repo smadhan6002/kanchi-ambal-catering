@@ -6,17 +6,24 @@ import {
   AlertCircle,
 } from 'lucide-react';
 import { orderService, getOrderTotalPaid, getOrderBalanceDue, getOrderPaymentStatus } from '../../services/orderService';
+import {
+  calculateOrderPaymentSummary,
+  formatInrCurrency,
+  SUPPORTED_PAYMENT_METHODS,
+} from '../../utils/paymentCalculations';
 import { useLanguage } from '../../context/LanguageContext';
 import type { Order, PaymentMethod } from '../../types/admin';
 
 interface PaymentRow {
   paymentId: string;
   orderId: string;
+  orderNumber: string;
   customerName: string;
   mobile: string;
   amount: number;
   date: string;
   method: PaymentMethod | string;
+  transactionRef?: string;
   note?: string;
   totalOrderAmount: number;
   balanceDue: number;
@@ -52,43 +59,29 @@ export const AdminPayments: React.FC = () => {
     return orders.filter((o) => getOrderPaymentStatus(o) === 'Paid').length;
   }, [orders]);
 
-  // Extract all payment transaction rows from orders
+  // Extract strictly verified payment transaction rows (never synthesize legacy advance rows)
   const allPaymentRows = useMemo<PaymentRow[]>(() => {
     const rows: PaymentRow[] = [];
 
     orders.forEach((order) => {
-      const balance = getOrderBalanceDue(order);
-      if (order.payments && order.payments.length > 0) {
-        order.payments.forEach((p) => {
-          rows.push({
-            paymentId: p.id,
-            orderId: order.id,
-            customerName: order.customerName,
-            mobile: order.mobile,
-            amount: p.amount,
-            date: p.date,
-            method: p.method,
-            note: p.note,
-            totalOrderAmount: order.totalAmount,
-            balanceDue: balance,
-            orderStatus: order.status,
-          });
-        });
-      } else if (order.advanceAmount && order.advanceAmount > 0) {
+      const summary = calculateOrderPaymentSummary(order.totalAmount, order.payments);
+      summary.payments.forEach((p) => {
         rows.push({
-          paymentId: `${order.id}-adv`,
+          paymentId: p.id,
           orderId: order.id,
+          orderNumber: order.orderNumber || order.id,
           customerName: order.customerName,
           mobile: order.mobile,
-          amount: order.advanceAmount,
-          date: order.orderDate,
-          method: 'Cash',
-          note: 'Advance payment',
-          totalOrderAmount: order.totalAmount,
-          balanceDue: balance,
+          amount: p.amount,
+          date: p.date,
+          method: p.method,
+          transactionRef: p.transactionRef,
+          note: p.note,
+          totalOrderAmount: summary.totalAmount,
+          balanceDue: summary.balanceDue,
           orderStatus: order.status,
         });
-      }
+      });
     });
 
     return rows.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
@@ -100,7 +93,9 @@ export const AdminPayments: React.FC = () => {
       const matchSearch =
         !q ||
         row.orderId.toLowerCase().includes(q) ||
+        row.orderNumber.toLowerCase().includes(q) ||
         row.customerName.toLowerCase().includes(q) ||
+        (row.transactionRef && row.transactionRef.toLowerCase().includes(q)) ||
         row.mobile.includes(q);
 
       const matchMethod = methodFilter === 'all' || row.method === methodFilter;
@@ -175,12 +170,11 @@ export const AdminPayments: React.FC = () => {
           className="px-3 py-2.5 bg-white border border-slate-200 rounded-xl text-xs sm:text-sm font-medium focus:outline-none focus:ring-2 focus:ring-primary/40"
         >
           <option value="all">{isTa ? 'அனைத்து கட்டண முறைகள்' : 'All Payment Methods'}</option>
-          <option value="UPI">UPI</option>
-          <option value="Cash">Cash</option>
-          <option value="Bank Transfer">Bank Transfer</option>
-          <option value="Card">Card</option>
-          <option value="Cheque">Cheque</option>
-          <option value="Other">Other</option>
+          {SUPPORTED_PAYMENT_METHODS.map((m) => (
+            <option key={m} value={m}>
+              {m}
+            </option>
+          ))}
         </select>
       </div>
 
@@ -212,7 +206,7 @@ export const AdminPayments: React.FC = () => {
                       {row.date}
                     </td>
                     <td className="px-5 py-3.5 font-mono text-primary font-bold text-xs">
-                      {row.orderId}
+                      {row.orderNumber}
                     </td>
                     <td className="px-5 py-3.5">
                       <p className="font-bold text-slate-900">{row.customerName}</p>
@@ -222,12 +216,17 @@ export const AdminPayments: React.FC = () => {
                       <span className="text-xs font-semibold bg-slate-100 text-slate-800 px-2.5 py-1 rounded-lg">
                         {row.method}
                       </span>
+                      {row.transactionRef && (
+                        <span className="block text-[11px] font-mono text-blue-700 mt-1">
+                          {row.transactionRef}
+                        </span>
+                      )}
                     </td>
                     <td className="px-5 py-3.5 font-extrabold text-slate-900">
-                      ₹{row.amount.toLocaleString('en-IN')}
+                      {formatInrCurrency(row.amount)}
                     </td>
                     <td className="px-5 py-3.5 font-semibold text-slate-600 text-xs">
-                      ₹{row.balanceDue.toLocaleString('en-IN')}
+                      {formatInrCurrency(row.balanceDue)}
                     </td>
                     <td className="px-5 py-3.5 text-xs text-slate-500 max-w-xs truncate">
                       {row.note || '—'}

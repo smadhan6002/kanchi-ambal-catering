@@ -101,17 +101,41 @@ interface OrderDetailProps {
   onOpenKitchenSheet: (order: Order) => void;
 }
 
+interface OrderFormSnapshot {
+  totalAmount: number;
+  status: OrderStatus;
+  notes: string;
+  adminNotes: string;
+}
+
+const normalizeFormText = (value?: string | null): string =>
+  (value ?? '').replace(/\r\n/g, '\n').trim();
+
+const createOrderSnapshot = (ord: Order): OrderFormSnapshot => ({
+  totalAmount: roundCurrency(ord.totalAmount),
+  status: ord.status,
+  notes: normalizeFormText(ord.notes),
+  adminNotes: normalizeFormText(ord.adminNotes),
+});
+
 const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose, onUpdated, onOpenKitchenSheet }) => {
   const { lang } = useLanguage();
   const isTa = lang === 'ta';
 
   const [order, setOrder] = useState<Order>(initialOrder);
-  const [totalAmt, setTotalAmt] = useState(String(initialOrder.totalAmount || ''));
+  const [savedSnapshot, setSavedSnapshot] = useState<OrderFormSnapshot>(() =>
+    createOrderSnapshot(initialOrder)
+  );
+  const [totalAmt, setTotalAmt] = useState(
+    initialOrder.totalAmount ? String(initialOrder.totalAmount) : ''
+  );
   const [payments, setPayments] = useState<OrderPayment[]>(getValidOrderPayments(initialOrder));
   const [notes, setNotes] = useState(initialOrder.notes || '');
   const [adminNotes, setAdminNotes] = useState(initialOrder.adminNotes || '');
   const [status, setStatus] = useState<OrderStatus>(initialOrder.status);
   const [payError, setPayError] = useState('');
+  const [saveError, setSaveError] = useState('');
+  const [saveSuccess, setSaveSuccess] = useState('');
   const [saving, setSaving] = useState(false);
   const [toast, setToast] = useState('');
   const [downloadingInvoice, setDownloadingInvoice] = useState(false);
@@ -183,10 +207,10 @@ const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose,
   const currentPayStatus: CanonicalPaymentStatus = paymentSummary.paymentStatus;
 
   const hasUnsavedChanges =
-    roundCurrency(total) !== roundCurrency(order.totalAmount) ||
-    status !== order.status ||
-    notes !== (order.notes || '') ||
-    adminNotes !== (order.adminNotes || '');
+    total !== savedSnapshot.totalAmount ||
+    status !== savedSnapshot.status ||
+    normalizeFormText(notes) !== savedSnapshot.notes ||
+    normalizeFormText(adminNotes) !== savedSnapshot.adminNotes;
 
   function openAddPaymentModal(mode: 'standard' | 'partial_status' | 'full_confirm' = 'standard') {
     if (loadingPayments || paymentsLoadError) {
@@ -251,6 +275,10 @@ const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose,
     try {
       const updated = await orderService.syncOrderPaymentStatus(order.id, targetStatus, total);
       setOrder(updated);
+      setSavedSnapshot((prev) => ({
+        ...prev,
+        totalAmount: roundCurrency(updated.totalAmount),
+      }));
       onUpdated();
       showToast(isTa ? 'கட்டண நிலை வெற்றிகரமாக புதுப்பிக்கப்பட்டது.' : 'Payment status updated successfully.');
     } catch (err: any) {
@@ -308,6 +336,10 @@ const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose,
         );
         setOrder(result.order);
         setPayments(result.payments);
+        setSavedSnapshot((prev) => ({
+          ...prev,
+          totalAmount: roundCurrency(result.order.totalAmount),
+        }));
         setIsPaymentModalOpen(false);
         onUpdated();
         showToast(isTa ? 'கட்டணம் வெற்றிகரமாக புதுப்பிக்கப்பட்டது.' : 'Payment updated successfully.');
@@ -326,6 +358,10 @@ const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose,
         );
         setOrder(result.order);
         setPayments(result.payments);
+        setSavedSnapshot((prev) => ({
+          ...prev,
+          totalAmount: roundCurrency(result.order.totalAmount),
+        }));
         setIsPaymentModalOpen(false);
         onUpdated();
         showToast(isTa ? 'கட்டணம் வெற்றிகரமாக சேமிக்கப்பட்டது.' : 'Payment saved successfully.');
@@ -345,6 +381,10 @@ const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose,
       const result = await orderService.deletePayment(order.id, deletingPaymentId, total);
       setOrder(result.order);
       setPayments(result.payments);
+      setSavedSnapshot((prev) => ({
+        ...prev,
+        totalAmount: roundCurrency(result.order.totalAmount),
+      }));
       setDeletingPaymentId(null);
       onUpdated();
       showToast(isTa ? 'கட்டணப் பதிவு நீக்கப்பட்டது.' : 'Payment deleted successfully.');
@@ -358,9 +398,18 @@ const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose,
   }
 
   async function handleSave() {
+    if (saving) return;
     setPayError('');
-    if (isNaN(Number(totalAmt || 0)) || Number(totalAmt || 0) < 0) {
-      setPayError(isTa ? 'மொத்த தொகை ₹0 அல்லது அதற்கு மேல் இருக்க வேண்டும்.' : 'Total amount must be ₹0 or greater.');
+    setSaveError('');
+    setSaveSuccess('');
+
+    const rawParsed = totalAmt.trim() === '' ? 0 : Number(totalAmt);
+    if (!Number.isFinite(rawParsed) || rawParsed < 0) {
+      const invalidMsg = isTa
+        ? 'மொத்த தொகை ₹0 அல்லது அதற்கு மேல் இருக்க வேண்டும்.'
+        : 'Total amount must be ₹0 or greater.';
+      setPayError(invalidMsg);
+      setSaveError(invalidMsg);
       return;
     }
 
@@ -372,16 +421,29 @@ const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose,
         notes,
         adminNotes,
       });
-      if (updated) {
-        setOrder(updated);
-        setTotalAmt(String(updated.totalAmount || ''));
-        setPayments(updated.payments || payments);
-      }
+
+      const normalizedNotes = updated.notes || '';
+      const normalizedAdminNotes = updated.adminNotes || '';
+      setOrder(updated);
+      setTotalAmt(updated.totalAmount > 0 ? String(updated.totalAmount) : '');
+      setPayments(updated.payments || payments);
+      setStatus(updated.status);
+      setNotes(normalizedNotes);
+      setAdminNotes(normalizedAdminNotes);
+      setSavedSnapshot(createOrderSnapshot(updated));
+
+      const successMsg = isTa
+        ? 'ஆர்டர் விவரங்கள் வெற்றிகரமாக சேமிக்கப்பட்டன.'
+        : 'Order details saved successfully.';
+      setSaveSuccess(successMsg);
       onUpdated();
-      showToast(isTa ? 'ஆர்டர் விவரங்கள் சேமிக்கப்பட்டன.' : 'Order saved successfully.');
+      showToast(isTa ? 'மாற்றங்கள் சேமிக்கப்பட்டன.' : 'Changes saved successfully.');
     } catch (err: any) {
       console.error('Save order error:', err);
-      setPayError(err.message || 'Failed to save order to Supabase.');
+      const errMsg = err?.message || 'Failed to save order details to Supabase.';
+      setPayError(errMsg);
+      setSaveError(errMsg);
+      showToast(errMsg);
     } finally {
       setSaving(false);
     }
@@ -389,11 +451,13 @@ const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose,
 
   async function handleDownloadInvoice() {
     setPayError('');
+    setSaveError('');
     if (hasUnsavedChanges) {
       const msg = isTa
         ? 'பில் (Invoice PDF) உருவாக்கும் முன் மாற்றங்களைச் சேமிக்கவும்.'
         : 'Please click "Save Changes" before generating the Invoice PDF.';
       setPayError(msg);
+      setSaveError(msg);
       showToast(msg);
       return;
     }
@@ -405,7 +469,11 @@ const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose,
       setPaymentsLoadError('');
       setOrder(verifiedOrder);
       setPayments(verifiedOrder.payments || []);
-      setTotalAmt(String(verifiedOrder.totalAmount || ''));
+      setTotalAmt(verifiedOrder.totalAmount > 0 ? String(verifiedOrder.totalAmount) : '');
+      setStatus(verifiedOrder.status);
+      setNotes(verifiedOrder.notes || '');
+      setAdminNotes(verifiedOrder.adminNotes || '');
+      setSavedSnapshot(createOrderSnapshot(verifiedOrder));
 
       const inv = await invoiceService.issueOrGetLatestInvoice(verifiedOrder);
       await generateInvoicePDF(verifiedOrder, inv, lang);
@@ -707,6 +775,8 @@ const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose,
                       onChange={(e) => {
                         setTotalAmt(e.target.value);
                         setPayError('');
+                        setSaveError('');
+                        setSaveSuccess('');
                       }}
                       className="w-full pl-8 pr-4 py-2 border border-slate-300 rounded-lg text-sm font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-primary/40 bg-white"
                       placeholder="0"
@@ -889,10 +959,16 @@ const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose,
             {/* Status & Notes */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Order Status</label>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  {isTa ? 'ஆர்டர் நிலை' : 'Order Status'}
+                </label>
                 <select
                   value={status}
-                  onChange={(e) => setStatus(e.target.value as OrderStatus)}
+                  onChange={(e) => {
+                    setStatus(e.target.value as OrderStatus);
+                    setSaveError('');
+                    setSaveSuccess('');
+                  }}
                   className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/40 bg-white"
                 >
                   {ORDER_STATUSES.map((s) => (
@@ -906,11 +982,15 @@ const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose,
 
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1">
-                Customer Instructions / Notes
+                {isTa ? 'வாடிக்கையாளர் குறிப்புகள்' : 'Customer Instructions / Notes'}
               </label>
               <textarea
                 value={notes}
-                onChange={(e) => setNotes(e.target.value)}
+                onChange={(e) => {
+                  setNotes(e.target.value);
+                  setSaveError('');
+                  setSaveSuccess('');
+                }}
                 rows={2}
                 className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/40 resize-none"
                 placeholder="Customer instructions, allergies, delivery requests…"
@@ -919,25 +999,58 @@ const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose,
 
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1">
-                Internal Admin Notes
+                {isTa ? 'உள் நிர்வாகக் குறிப்புகள்' : 'Internal Admin Notes'}
               </label>
               <textarea
                 value={adminNotes}
-                onChange={(e) => setAdminNotes(e.target.value)}
+                onChange={(e) => {
+                  setAdminNotes(e.target.value);
+                  setSaveError('');
+                  setSaveSuccess('');
+                }}
                 rows={2}
                 className="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary/40 resize-none bg-slate-50/50"
                 placeholder="Internal catering notes, cook assigned, vessel return reminders…"
               />
             </div>
 
+            {/* Save Error / Success Feedback right beside Save Changes button */}
+            {saveError && (
+              <div
+                role="alert"
+                className="bg-red-50 border border-red-200 text-red-700 rounded-xl px-3.5 py-2.5 text-xs flex items-start gap-2"
+              >
+                <AlertTriangle size={14} className="flex-shrink-0 mt-0.5" />
+                <span>{saveError}</span>
+              </div>
+            )}
+
+            {saveSuccess && !hasUnsavedChanges && (
+              <div
+                role="status"
+                className="bg-green-50 border border-green-200 text-green-800 rounded-xl px-3.5 py-2.5 text-xs flex items-center gap-2 font-medium"
+              >
+                <Check size={14} className="flex-shrink-0 text-green-600" />
+                <span>{saveSuccess}</span>
+              </div>
+            )}
+
             {/* Actions */}
             <div className="flex pt-1">
               <button
+                type="button"
                 onClick={handleSave}
                 disabled={saving}
-                className="w-full bg-primary hover:bg-primary/90 disabled:opacity-60 text-white py-2.5 rounded-xl text-sm font-semibold transition-colors cursor-pointer shadow-sm"
+                className="w-full bg-primary hover:bg-primary/90 disabled:opacity-60 disabled:cursor-not-allowed text-white py-2.5 rounded-xl text-sm font-semibold transition-colors cursor-pointer shadow-sm inline-flex items-center justify-center gap-2"
               >
-                {saving ? 'Saving…' : 'Save Changes'}
+                {saving ? (
+                  <>
+                    <Loader2 size={16} className="animate-spin" />
+                    <span>{isTa ? 'சேமிக்கிறது…' : 'Saving...'}</span>
+                  </>
+                ) : (
+                  <span>{isTa ? 'மாற்றங்களைச் சேமி' : 'Save Changes'}</span>
+                )}
               </button>
             </div>
           </div>
@@ -1608,6 +1721,7 @@ export const AdminOrders: React.FC<AdminOrdersProps> = ({ onOpenKitchenSheet: _o
       {/* Order Detail Modal */}
       {selectedOrder && (
         <OrderDetail
+          key={selectedOrder.id}
           order={selectedOrder}
           onClose={() => setSelectedOrder(null)}
           onOpenKitchenSheet={(ord) => setKitchenSheetOrder(ord)}

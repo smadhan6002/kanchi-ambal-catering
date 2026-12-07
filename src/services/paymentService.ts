@@ -32,11 +32,13 @@ const orderLocks = new Map<string, Promise<unknown>>();
 function withOrderPaymentLock<T>(orderUuid: string, fn: () => Promise<T>): Promise<T> {
   const prev = orderLocks.get(orderUuid) || Promise.resolve();
   const next = prev.catch(() => {}).then(fn);
-  const cleanup = next.finally(() => {
-    if (orderLocks.get(orderUuid) === cleanup) {
-      orderLocks.delete(orderUuid);
-    }
-  });
+  const cleanup = next
+    .catch(() => {})
+    .finally(() => {
+      if (orderLocks.get(orderUuid) === cleanup) {
+        orderLocks.delete(orderUuid);
+      }
+    });
   orderLocks.set(orderUuid, cleanup);
   return next;
 }
@@ -138,17 +140,30 @@ function toFriendlyMutationError(err: unknown, context: string, fallbackMessage:
   return new Error(fallbackMessage);
 }
 
+function extractMissingColumnName(err: { message?: string; details?: string } | null | undefined): string | null {
+  const text = `${err?.message || ''} ${err?.details || ''}`;
+  // PostgREST format: Could not find the 'admin_notes' column of 'orders' in the schema cache
+  const pgrstMatch = text.match(/Could not find the ['"]([a-zA-Z0-9_]+)['"] column/i);
+  if (pgrstMatch) return pgrstMatch[1];
+  // Postgres format: column "admin_notes" of relation "orders" does not exist
+  const pgMatch = text.match(/column\s+(?:[a-zA-Z0-9_]+\.)?["']?([a-zA-Z0-9_]+)["']?\s+(?:of relation\s+["'][a-zA-Z0-9_]+["']\s+)?does not exist/i);
+  if (pgMatch) return pgMatch[1];
+  return null;
+}
+
 /**
- * Synchronizes order payment summary columns in `public.orders` without touching `updated_at` on missing-column fallback.
+ * Synchronizes order payment summary and editable order fields in `public.orders`.
+ * Dynamically strips missing optional schema columns if older DB migrations haven't run yet,
+ * verifies via `.select('*').maybeSingle()` that an actual row was updated, and returns the saved DB row.
  */
 export async function syncOrderSummaryColumns(
   orderUuid: string,
   summary: OrderPaymentSummary,
   extraFields: Record<string, any> = {}
-): Promise<void> {
-  if (!isSupabaseConfigured) return;
+): Promise<Record<string, any> | null> {
+  if (!isSupabaseConfigured) return null;
 
-  const fullPayload: Record<string, any> = {
+  const workingPayload: Record<string, any> = {
     total_amount: summary.totalAmount,
     advance_amount: summary.totalPaid,
     paid_amount: summary.totalPaid,
@@ -159,18 +174,69 @@ export async function syncOrderSummaryColumns(
     ...extraFields,
   };
 
-  let { error } = await supabase.from('orders').update(fullPayload).eq('id', orderUuid);
+  const optionalOrderCols = new Set([
+    'paid_amount',
+    'balance_paid',
+    'payments',
+    'status',
+    'admin_notes',
+    'updated_at',
+  ]);
 
-  if (error && isPaymentSchemaError(error)) {
-    const { paid_amount: _pa, balance_paid: _bp, payments: _pm, ...corePayload } = fullPayload;
-    const retry = await supabase.from('orders').update(corePayload).eq('id', orderUuid);
-    error = retry.error;
+  let updatedRow: Record<string, any> | null = null;
+  let lastError: any = null;
+
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const { data, error } = await supabase
+      .from('orders')
+      .update(workingPayload)
+      .eq('id', orderUuid)
+      .select('*')
+      .maybeSingle();
+
+    if (!error) {
+      updatedRow = data as Record<string, any> | null;
+      lastError = null;
+      break;
+    }
+
+    lastError = error;
+    if (!isPaymentSchemaError(error)) {
+      break;
+    }
+
+    const missingCol = extractMissingColumnName(error);
+    console.warn('[paymentService] Optional orders column unavailable, adapting payload:', missingCol || error.message);
+
+    if (missingCol && Object.prototype.hasOwnProperty.call(workingPayload, missingCol)) {
+      delete workingPayload[missingCol];
+      continue;
+    }
+
+    // Fallback bulk strip of optional columns if missing column name couldn't be parsed
+    let removedAny = false;
+    for (const optCol of optionalOrderCols) {
+      if (Object.prototype.hasOwnProperty.call(workingPayload, optCol)) {
+        delete workingPayload[optCol];
+        removedAny = true;
+      }
+    }
+    if (!removedAny) break;
   }
 
-  if (error) {
-    console.error('[paymentService] syncOrderSummaryColumns failed:', error);
-    throw new Error('Order payment totals could not be updated in database.');
+  if (lastError) {
+    console.error('[paymentService] syncOrderSummaryColumns failed:', lastError);
+    throw new Error(`Order details could not be saved in Supabase: ${lastError.message}`);
   }
+
+  if (!updatedRow) {
+    console.error('[paymentService] Orders update returned 0 rows for id:', orderUuid);
+    throw new Error(
+      'Order update did not modify any database row. Please refresh, verify admin permissions, and retry.'
+    );
+  }
+
+  return updatedRow;
 }
 
 export const paymentService = {
@@ -310,10 +376,18 @@ export const paymentService = {
 
         // If caller edited Total Amount concurrently in UI, ensure orders.total_amount matches before RPC check
         if (roundCurrency(ordRow.total_amount) !== effectiveTotal) {
-          await supabase
+          const { data: totRow, error: totErr } = await supabase
             .from('orders')
             .update({ total_amount: effectiveTotal })
-            .eq('id', input.orderUuid);
+            .eq('id', input.orderUuid)
+            .select('id')
+            .maybeSingle();
+          if (totErr) {
+            throw new Error(`Unable to update order total amount: ${totErr.message}`);
+          }
+          if (!totRow) {
+            throw new Error('Unable to verify order total update in database (0 rows modified).');
+          }
         }
 
         // 2. Try atomic PostgreSQL RPC using exact `p_transaction_reference` parameter

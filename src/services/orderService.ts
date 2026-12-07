@@ -976,11 +976,37 @@ export const orderService = {
     }
 
     const orderUuid = await this.resolveOrderUuid(orderId);
-    const freshPayments = await this.getPaymentsForOrder(orderUuid);
-    const order = this.getById(orderId) || this.getById(orderUuid);
-    const combinedNotes = `[Address: ${order?.eventAddress || 'Not specified'}] [Event: ${order?.eventType || 'Catering'}] [Source: ${order?.orderSource || 'Website'}] ${data.notes ?? order?.notes ?? ''}`.trim();
+    const cleanInputNotes = (data.notes ?? '').replace(/\r\n/g, '\n').trim();
+    const cleanInputAdminNotes = (data.adminNotes ?? '').replace(/\r\n/g, '\n').trim();
 
-    const baseOrder: Order = order || {
+    let freshPayments: OrderPayment[];
+    let freshOrderRow: SupabaseOrderRow | null = null;
+
+    if (isSupabaseConfigured) {
+      const { data: ordRow, error: ordErr } = await supabase
+        .from('orders')
+        .select('*')
+        .eq('id', orderUuid)
+        .maybeSingle();
+
+      if (ordErr) {
+        console.error('[orderService] Failed to load order before saving:', ordErr);
+        throw new Error(`Unable to verify order record in Supabase: ${ordErr.message}`);
+      }
+      if (!ordRow) {
+        throw new Error(`Order record (${orderId}) was not found in Supabase.`);
+      }
+      freshOrderRow = ordRow as SupabaseOrderRow;
+      freshPayments = await paymentService.fetchPaymentsForOrder(orderUuid);
+    } else {
+      freshPayments = await this.getPaymentsForOrder(orderUuid);
+    }
+
+    const existingOrder = freshOrderRow
+      ? mapRowToOrder(freshOrderRow)
+      : this.getById(orderId) || this.getById(orderUuid);
+
+    const baseOrder: Order = existingOrder || {
       id: orderUuid,
       orderNumber: orderId,
       customerName: 'Customer',
@@ -994,23 +1020,32 @@ export const orderService = {
       paymentStatus: 'Unpaid',
       status: data.status || 'Pending',
       items: [],
-      notes: data.notes ?? '',
-      adminNotes: data.adminNotes,
+      notes: cleanInputNotes,
+      adminNotes: cleanInputAdminNotes || undefined,
       guestCount: null,
       invoiceGenerated: false,
       createdAt: new Date().toISOString(),
     };
 
-    const { order: updatedOrder, summary } = applySummaryToOrder(
+    const existingLocalItems = (this.getById(orderUuid) || this.getById(orderId))?.items;
+    if ((!baseOrder.items || baseOrder.items.length === 0) && existingLocalItems?.length) {
+      baseOrder.items = existingLocalItems;
+    }
+
+    const combinedNotes = `[Address: ${baseOrder.eventAddress || 'Not specified'}] [Event: ${baseOrder.eventType || 'Catering'}] [Source: ${baseOrder.orderSource || 'Website'}] ${data.notes !== undefined ? cleanInputNotes : (baseOrder.notes || '')}`.trim();
+
+    const preSave = applySummaryToOrder(
       {
         ...baseOrder,
         status: data.status ?? baseOrder.status,
-        notes: data.notes ?? baseOrder.notes,
-        adminNotes: data.adminNotes ?? baseOrder.adminNotes,
+        notes: data.notes !== undefined ? cleanInputNotes : baseOrder.notes,
+        adminNotes: data.adminNotes !== undefined ? (cleanInputAdminNotes || undefined) : baseOrder.adminNotes,
       },
       totalAmt,
       freshPayments
     );
+
+    let finalOrder = preSave.order;
 
     if (isSupabaseConfigured) {
       const extra: Record<string, any> = {};
@@ -1022,21 +1057,31 @@ export const orderService = {
         extra.notes = combinedNotes;
       }
       if (data.adminNotes !== undefined) {
-        extra.admin_notes = data.adminNotes || null;
+        extra.admin_notes = cleanInputAdminNotes || null;
       }
-      await syncOrderSummaryColumns(orderUuid, summary, extra);
+
+      const savedDbRow = await syncOrderSummaryColumns(orderUuid, preSave.summary, extra);
+      if (savedDbRow) {
+        const mappedSaved = mapRowToOrder(savedDbRow as SupabaseOrderRow);
+        mappedSaved.items = baseOrder.items;
+        // Preserve normalized adminNotes/notes consistent with saved values cleanly
+        if (savedDbRow.admin_notes === undefined && data.adminNotes !== undefined) {
+          mappedSaved.adminNotes = cleanInputAdminNotes || undefined;
+        }
+        finalOrder = applySummaryToOrder(mappedSaved, mappedSaved.totalAmount, freshPayments).order;
+      }
     }
 
     const all = this.getAll();
     const idx = all.findIndex((o) => o.id === orderId || o.orderNumber === orderId || o.id === orderUuid);
     if (idx !== -1) {
-      all[idx] = { ...all[idx], ...updatedOrder };
+      all[idx] = { ...all[idx], ...finalOrder };
     } else {
-      all.unshift(updatedOrder);
+      all.unshift(finalOrder);
     }
     localStorage.setItem(ORDERS_KEY, JSON.stringify(all));
 
-    return updatedOrder;
+    return finalOrder;
   },
 
   markInvoiceGenerated(id: string): Promise<Order | undefined> {

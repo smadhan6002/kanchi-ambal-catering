@@ -1,7 +1,7 @@
 -- ==============================================================================
 -- KANCHI AMBAL CATERING — READ-ONLY PRODUCTION DATABASE VERIFICATION SUITE
 -- File: supabase_verification.sql
--- Production URL: https://kanchi-ambalcatering.vercel.app/
+-- Production URL: https://kanchiambal-catering.vercel.app/
 --
 -- EXECUTION ORDER: Run AFTER Steps 1–3 (Step 4 of 4 — strictly read-only).
 -- Safe to run anytime; contains ZERO mutations.

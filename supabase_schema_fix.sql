@@ -1,7 +1,7 @@
 -- ==============================================================================
 -- KANCHI AMBAL CATERING — PRODUCTION SCHEMA, PAYMENT RPC & EXPENSE FIX
 -- File: supabase_schema_fix.sql
--- Production URL: https://kanchi-ambalcatering.vercel.app/
+-- Production URL: https://kanchiambal-catering.vercel.app/
 --
 -- EXECUTION ORDER:
 --   Step 1 (this file): supabase_schema_fix.sql

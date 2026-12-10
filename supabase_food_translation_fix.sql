@@ -1,7 +1,7 @@
 -- ==============================================================================
 -- KANCHI AMBAL CATERING — COMPLETE ENGLISH & TAMIL FOOD TRANSLATION MIGRATION
 -- File: supabase_food_translation_fix.sql
--- Production URL: https://kanchi-ambalcatering.vercel.app/
+-- Production URL: https://kanchiambal-catering.vercel.app/
 --
 -- EXECUTION ORDER: Run AFTER supabase_schema_fix.sql (Step 2 of 4).
 --

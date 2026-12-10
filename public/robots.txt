@@ -3,4 +3,4 @@ Allow: /
 Disallow: /admin
 Disallow: /admin/
 
-Sitemap: https://kanchiambalcatering.vercel.app/sitemap.xml
+Sitemap: https://kanchiambal-catering.vercel.app/sitemap.xml

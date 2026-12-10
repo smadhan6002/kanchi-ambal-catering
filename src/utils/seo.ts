@@ -5,7 +5,7 @@
  */
 
 export const SEO_CONFIG = {
-  canonicalBase: 'https://kanchiambal-catering.vercel.app',
+  canonicalBase: 'https://kanchiambalcatering01.vercel.app',
   businessNameEn: 'Kanchi Ambal Catering',
   businessNameTa: 'காஞ்சி அம்பாள் கேட்டரிங்',
   phonePrimary: '+91 72000 15790',
@@ -15,7 +15,7 @@ export const SEO_CONFIG = {
     latitude: '12.8342',
     longitude: '79.7036',
   },
-  defaultImage: 'https://kanchiambal-catering.vercel.app/og-image.jpg',
+  defaultImage: 'https://kanchiambalcatering01.vercel.app/og-image.jpg',
 };
 
 function setMetaTag(nameOrProperty: 'name' | 'property', attrValue: string, content: string) {

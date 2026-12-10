@@ -1,7 +1,7 @@
 -- ==============================================================================
 -- KANCHI AMBAL CATERING — PRODUCTION ROW LEVEL SECURITY (RLS) & RBAC HARDENING
 -- File: supabase_security_fix.sql
--- Production URL: https://kanchiambal-catering.vercel.app/
+-- Production URL: https://kanchiambalcatering01.vercel.app/
 --
 -- EXECUTION ORDER: Run AFTER supabase_schema_fix.sql & supabase_food_translation_fix.sql (Step 3 of 4).
 --

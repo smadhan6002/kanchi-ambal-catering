@@ -10,6 +10,7 @@ import type {
   InventoryDocumentItem,
 } from '../types/inventory';
 import { supabase, isSupabaseConfigured, hasAuthenticatedSession } from '../lib/supabase';
+import { upsertVerifiedSiteSetting } from './settingsService';
 
 const INVENTORY_ITEMS_KEY = 'kanchi_inventory_items';
 const INVENTORY_CATEGORIES_KEY = 'kanchi_inventory_categories';
@@ -379,14 +380,7 @@ function saveLocalMetaMap(metaMap: Record<string, InventoryItemMeta>): void {
 
 async function persistRemoteSetting(key: string, value: unknown): Promise<void> {
   if (!isSupabaseConfigured) return;
-  const { error } = await supabase.from('site_settings').upsert(
-    {
-      setting_key: key,
-      setting_value: value as Record<string, unknown>,
-      updated_at: new Date().toISOString(),
-    },
-    { onConflict: 'setting_key' }
-  );
+  const { error } = await upsertVerifiedSiteSetting(key, value);
   if (error) {
     console.warn(`Supabase site_settings (${key}) warning:`, error.message);
   }

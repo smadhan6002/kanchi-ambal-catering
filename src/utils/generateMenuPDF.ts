@@ -2,8 +2,12 @@ import jsPDF from 'jspdf';
 import { categories as staticCategories } from '../data/menu';
 import { dishService } from '../services/dishService';
 import { siteConfig, getBusinessName } from '../config/site';
-import { ta } from '../locales/ta';
 import logoImg from '../assets/LOGO.png';
+import {
+  getLocalizedCategoryName,
+  getLocalizedDishName,
+} from './foodLocalization';
+import { formatUnitLabel } from '../data/units';
 import {
   renderDocumentFooter,
   renderDecorativePageFrame,
@@ -38,18 +42,19 @@ function compileMenuData(): MenuPageCategory[] {
   const activeDishes = dishService.getActiveDishes();
 
   for (const cat of staticCategories) {
-    const catNameTa = ta.categories?.[cat.id] || cat.name;
+    const catNameEn = getLocalizedCategoryName(cat.id, 'en', cat.name);
+    const catNameTa = getLocalizedCategoryName(cat.id, 'ta', cat.name);
     const catDishes = activeDishes.filter((d) => d.categoryId === cat.id);
     if (catDishes.length > 0) {
       result.push({
         id: cat.id,
-        name: cat.name,
+        name: catNameEn,
         nameTa: catNameTa,
         dishes: catDishes.map((d) => ({
           id: d.id,
-          name: d.name,
-          nameTa: d.nameTa,
-          category: cat.name,
+          name: getLocalizedDishName(d.id, d.name, 'en', d.nameTa),
+          nameTa: getLocalizedDishName(d.id, d.name, 'ta', d.nameTa),
+          category: catNameEn,
           categoryId: d.categoryId,
           image: d.image,
           defaultUnit: d.defaultUnit,
@@ -66,16 +71,16 @@ function compileMenuData(): MenuPageCategory[] {
     if (!target) {
       target = {
         id: od.categoryId,
-        name: od.categoryName || od.categoryId,
-        nameTa: od.categoryName || od.categoryId,
+        name: getLocalizedCategoryName(od.categoryId, 'en', od.categoryName || od.categoryId),
+        nameTa: getLocalizedCategoryName(od.categoryId, 'ta', od.categoryName || od.categoryId),
         dishes: [],
       };
       result.push(target);
     }
     target.dishes.push({
       id: od.id,
-      name: od.name,
-      nameTa: od.nameTa,
+      name: getLocalizedDishName(od.id, od.name, 'en', od.nameTa),
+      nameTa: getLocalizedDishName(od.id, od.name, 'ta', od.nameTa),
       category: target.name,
       categoryId: od.categoryId,
       image: od.image,
@@ -131,7 +136,7 @@ export async function generateMenuPDF(
 
   for (const cat of menuCategories) {
     const isFirstPage = pagesData.length === 0;
-    const maxH = isFirstPage ? 1320 : 1480;
+    const maxH = isFirstPage ? 1290 : 1450;
     // Category height: 48px header + dish rows in 2 columns (40px per row) + 24px bottom gap
     const catH = 48 + Math.ceil(cat.dishes.length / 2) * 40 + 24;
 
@@ -217,8 +222,8 @@ export async function generateMenuPDF(
       );
 
       const menuTitle = isTa
-        ? `${siteConfig.name} • பாரம்பரிய கேட்டரிங் மெனு பட்டியல்`
-        : 'காஞ்சி அம்பாள் பாரம்பரிய கேட்டரிங் மெனு பட்டியல் (FOOD MENU)';
+        ? 'பாரம்பரிய தென்னிந்திய சைவ கேட்டரிங் மெனு பட்டியல்'
+        : 'Traditional Pure Vegetarian Food Menu Catalogue';
       drawFittedText(
         ctx,
         menuTitle,
@@ -235,7 +240,9 @@ export async function generateMenuPDF(
 
       drawFittedText(
         ctx,
-        `Ph: +91 ${siteConfig.whatsappNumber}  •  Kanchipuram, Tamil Nadu  •  Traditional Pure Vegetarian`,
+        isTa
+          ? `தொடர்புக்கு: +91 ${siteConfig.whatsappNumber}  •  காஞ்சிபுரம், தமிழ்நாடு  •  சுத்த சைவ உணவு சேவை`
+          : `Ph: +91 ${siteConfig.whatsappNumber}  •  Kanchipuram, Tamil Nadu  •  Traditional Pure Vegetarian`,
         200,
         y + 122,
         PAGE_WIDTH - 260,
@@ -304,20 +311,27 @@ export async function generateMenuPDF(
     const pageCategories = pagesData[pageIdx];
 
     for (const cat of pageCategories) {
-      // Category Header Bar
+      // Category Header Bar strictly respecting selected language
       ctx.fillStyle = '#F8FAFC';
       ctx.fillRect(45, y, PAGE_WIDTH - 90, 36);
 
       ctx.fillStyle = '#EA580C';
       ctx.fillRect(45, y, 6, 36);
 
-      ctx.fillStyle = '#0F172A';
-      ctx.font = 'bold 18px "Inter", "Segoe UI", sans-serif';
-      ctx.fillText(cat.name, 62, y + 24);
-
-      ctx.font = 'bold 16px "Noto Sans Tamil", "Latha", sans-serif';
-      ctx.fillStyle = '#EA580C';
-      ctx.fillText(`(${cat.nameTa})`, 62 + ctx.measureText(cat.name).width + 12, y + 24);
+      const categoryHeaderLabel = isTa ? cat.nameTa : cat.name;
+      drawFittedText(
+        ctx,
+        categoryHeaderLabel,
+        62,
+        y + 24,
+        PAGE_WIDTH - 130,
+        17,
+        12,
+        '"Noto Sans Tamil", "Inter", sans-serif',
+        'bold',
+        '#0F172A',
+        'left'
+      );
 
       y += 48;
 
@@ -344,43 +358,60 @@ export async function generateMenuPDF(
 
         // Dish card background
         ctx.fillStyle = rowInCol % 2 === 0 ? '#F8FAFC' : '#FFFFFF';
-        ctx.fillRect(colX, itemY, colWidth, 34);
+        ctx.fillRect(colX, itemY, colWidth, 36);
 
         // Thumbnail image or placeholder dot
         const dishImg = loadedImagesMap.get(dish.id);
         if (dishImg) {
           ctx.save();
           ctx.beginPath();
-          ctx.arc(colX + 18, itemY + 17, 12, 0, Math.PI * 2);
+          ctx.arc(colX + 18, itemY + 18, 12, 0, Math.PI * 2);
           ctx.clip();
-          ctx.drawImage(dishImg, colX + 6, itemY + 5, 24, 24);
+          ctx.drawImage(dishImg, colX + 6, itemY + 6, 24, 24);
           ctx.restore();
         } else {
           ctx.fillStyle = '#EA580C';
           ctx.beginPath();
-          ctx.arc(colX + 18, itemY + 17, 4, 0, Math.PI * 2);
+          ctx.arc(colX + 18, itemY + 18, 4, 0, Math.PI * 2);
           ctx.fill();
         }
 
-        // Dish Name (English)
-        ctx.fillStyle = '#1E293B';
-        ctx.font = 'bold 13px "Inter", "Segoe UI", sans-serif';
-        const truncatedEn = dish.name.length > 24 ? dish.name.substring(0, 22) + '…' : dish.name;
-        ctx.fillText(truncatedEn, colX + 38, itemY + 16);
+        // Dish Name strictly respecting selected language without truncation
+        const primaryDishLabel = isTa ? dish.nameTa : dish.name;
+        const unitLabel = dish.defaultUnit ? formatUnitLabel(dish.defaultUnit, isTa) : '';
+        const textMaxW = unitLabel ? colWidth - 130 : colWidth - 52;
 
-        // Dish Name (Tamil)
-        ctx.fillStyle = '#64748B';
-        ctx.font = '12px "Noto Sans Tamil", "Latha", sans-serif';
-        const truncatedTa = dish.nameTa.length > 22 ? dish.nameTa.substring(0, 20) + '…' : dish.nameTa;
-        ctx.fillText(truncatedTa, colX + 38, itemY + 30);
+        drawFittedText(
+          ctx,
+          primaryDishLabel,
+          colX + 38,
+          itemY + 23,
+          textMaxW,
+          13,
+          9.5,
+          '"Noto Sans Tamil", "Inter", sans-serif',
+          'bold',
+          '#1E293B',
+          'left'
+        );
 
-        // Unit badge
-        if (dish.defaultUnit) {
+        // Localized Unit badge
+        if (unitLabel) {
           ctx.fillStyle = '#FED7AA';
-          ctx.fillRect(colX + colWidth - 80, itemY + 8, 70, 18);
-          ctx.fillStyle = '#9A3412';
-          ctx.font = 'bold 10px "Inter", "Segoe UI", sans-serif';
-          ctx.fillText(dish.defaultUnit, colX + colWidth - 72, itemY + 21);
+          ctx.fillRect(colX + colWidth - 86, itemY + 8, 78, 20);
+          drawFittedText(
+            ctx,
+            unitLabel,
+            colX + colWidth - 47,
+            itemY + 22,
+            70,
+            10.5,
+            8,
+            '"Noto Sans Tamil", "Inter", sans-serif',
+            'bold',
+            '#9A3412',
+            'center'
+          );
         }
       }
 

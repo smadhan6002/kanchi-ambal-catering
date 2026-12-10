@@ -584,7 +584,7 @@ export const BananaLeafCustomizerModal: React.FC<BananaLeafCustomizerModalProps>
             {activeGroup.dishes.map((dish) => {
               const isSelected = selectedDishes.has(dish.dishId);
               const isAnimating = animatingId === dish.dishId;
-              const displayName = isTa ? dish.dishNameTa || dish.dishName : dish.dishName;
+              const displayName = getDishNameTa(dish.dishId, dish.dishName) || (isTa ? dish.dishNameTa || dish.dishName : dish.dishName);
 
               return (
                 <button

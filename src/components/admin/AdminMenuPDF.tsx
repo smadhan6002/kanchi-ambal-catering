@@ -151,8 +151,12 @@ export const AdminMenuPDF: React.FC = () => {
             >
               <div className="flex items-center justify-between">
                 <div>
-                  <h4 className="font-bold text-slate-800 text-sm">{cat.name}</h4>
-                  <p className="text-xs text-slate-500 font-medium">{t.categories[cat.id] || cat.name}</p>
+                  <h4 className="font-bold text-slate-800 text-sm">
+                    {isTa ? t.categories[cat.id] || cat.name : cat.name}
+                  </h4>
+                  <p className="text-xs text-slate-500 font-medium">
+                    {isTa ? cat.name : t.categories[cat.id] || ''}
+                  </p>
                 </div>
                 <span className="text-xs font-semibold bg-white border border-slate-200 text-slate-700 px-2 py-0.5 rounded-full">
                   {cat.items.length} {isTa ? 'பொருட்கள்' : 'items'}

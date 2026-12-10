@@ -9,6 +9,10 @@ import { siteConfig, getBusinessName } from '../config/site';
 import { formatUnitLabel } from '../services/kitchenSheetService';
 import logoImg from '../assets/LOGO.png';
 import {
+  getLocalizedDishName,
+  localizeOrderItemNotes,
+} from './foodLocalization';
+import {
   renderDocumentHeader,
   renderCompactDocumentHeader,
   renderDocumentFooter,
@@ -16,6 +20,7 @@ import {
   ensureFontsReady,
   loadImage,
   drawFittedText,
+  wrapCanvasText,
   COMPUTER_GENERATED_NOTICE,
   PAGE_GEOMETRY,
 } from './documentHeaderFooter';
@@ -112,11 +117,34 @@ function generateEnglishVectorPDF(sheet: KitchenOrderSheet): void {
   doc.setFont('helvetica', 'normal');
   doc.text(`Mobile: ${sheet.mobile}${sheet.alternativeMobile ? ` / ${sheet.alternativeMobile}` : ''}`, metaRight + 4, y + 19);
 
-  const venueText = sheet.eventAddress ? (sheet.eventAddress.length > 36 ? sheet.eventAddress.substring(0, 34) + '…' : sheet.eventAddress) : 'Venue: As confirmed';
-  doc.text(`Venue: ${venueText}`, metaRight + 4, y + 25);
-  doc.text(`Event Type: ${sheet.eventType || 'Catering Function'}`, metaRight + 4, y + 31);
+  const venueParts = [
+    sheet.cateringLocation,
+    sheet.eventAddress,
+    sheet.city,
+    sheet.pinCode ? `PIN: ${sheet.pinCode}` : '',
+    sheet.landmark ? `Landmark: ${sheet.landmark}` : '',
+  ].filter((p) => p && p.trim() && p.trim().toLowerCase() !== 'not specified');
+  const fullVenueStr = venueParts.length > 0 ? venueParts.join(', ') : 'Venue: As confirmed';
+  const wrappedVenue = doc.splitTextToSize(`Venue: ${fullVenueStr}`, colW - 8);
+  const extraVenueH = Math.max(0, (wrappedVenue.length - 1) * 4);
+  if (extraVenueH > 0) {
+    doc.setFillColor(...lightGray);
+    doc.setDrawColor(...borderGray);
+    doc.roundedRect(metaRight, y, colW, boxH + extraVenueH, 2, 2, 'FD');
+    doc.setFontSize(8);
+    doc.setTextColor(...slate600);
+    doc.setFont('helvetica', 'bold');
+    doc.text('CUSTOMER & VENUE', metaRight + 4, y + 6);
+    doc.setFontSize(9);
+    doc.setTextColor(...darkColor);
+    doc.text(`Customer: ${sheet.customerName}`, metaRight + 4, y + 13);
+    doc.setFont('helvetica', 'normal');
+    doc.text(`Mobile: ${sheet.mobile}${sheet.alternativeMobile ? ` / ${sheet.alternativeMobile}` : ''}`, metaRight + 4, y + 19);
+  }
+  doc.text(wrappedVenue, metaRight + 4, y + 25);
+  doc.text(`Event Type: ${sheet.eventType || 'Catering Function'}`, metaRight + 4, y + 31 + extraVenueH);
 
-  y += boxH + 6;
+  y += boxH + extraVenueH + 6;
 
   // ─── FOOD PREPARATION TABLE ───────────────────────────────
   const tableData = sheet.items.map((item, idx) => {
@@ -126,14 +154,16 @@ function generateEnglishVectorPDF(sheet: KitchenOrderSheet): void {
 
     const prepQtyStr = `${item.prepQuantity || '—'}`;
     const unitStr = formatUnitLabel(item.unit, false);
+    const localizedDish = getLocalizedDishName(item.dishId, item.dishName, 'en', item.dishNameTa);
+    const localizedNotes = localizeOrderItemNotes(item.kitchenNotes, 'en') || '—';
 
     return [
       String(idx + 1),
-      item.dishName,
+      localizedDish,
       custQtyStr,
       prepQtyStr,
       unitStr,
-      item.kitchenNotes || '—',
+      localizedNotes,
     ];
   });
 
@@ -367,52 +397,65 @@ async function generateTamilCanvasPDF(
       // ─── METADATA SECTION (Page 1) ──────────────────────────
       const colW = (PAGE_WIDTH - 110) / 2;
 
+      const fullAddrParts = [
+        sheet.cateringLocation,
+        sheet.eventAddress,
+        sheet.city,
+        sheet.pinCode ? `PIN: ${sheet.pinCode}` : '',
+        sheet.landmark ? `(${sheet.landmark})` : '',
+      ].filter((p) => p && p.trim() && p.trim().toLowerCase() !== 'not specified');
+      const fullAddrStr = fullAddrParts.length > 0 ? fullAddrParts.join(', ') : 'உறுதிசெய்யப்பட்டது';
+
+      ctx.font = '13px "Noto Sans Tamil", "Inter", sans-serif';
+      const addrLines = wrapCanvasText(ctx, `நிகழ்வு இடம்: ${fullAddrStr}`, colW - 36);
+      const cardH = Math.max(120, 96 + addrLines.length * 18 + 20);
+
       // Card 1
       ctx.fillStyle = '#F8FAFC';
-      ctx.fillRect(45, y, colW, 110);
+      ctx.fillRect(45, y, colW, cardH);
       ctx.strokeStyle = '#E2E8F0';
       ctx.lineWidth = 1;
-      ctx.strokeRect(45, y, colW, 110);
+      ctx.strokeRect(45, y, colW, cardH);
 
       ctx.fillStyle = '#EA580C';
-      ctx.fillRect(45, y, 6, 110);
+      ctx.fillRect(45, y, 6, cardH);
 
       ctx.fillStyle = '#1E293B';
       ctx.font = 'bold 15px "Noto Sans Tamil", "Inter", sans-serif';
-      ctx.fillText(`வாடிக்கையாளர் பெயர்: ${sheet.customerName}`, 62, y + 28);
-      ctx.font = '14px "Noto Sans Tamil", "Inter", sans-serif';
+      ctx.fillText(`வாடிக்கையாளர் பெயர்: ${sheet.customerName}`, 62, y + 26);
+      ctx.font = '13.5px "Noto Sans Tamil", "Inter", sans-serif';
       ctx.fillStyle = '#475569';
-      ctx.fillText(`கைப்பேசி எண்: ${sheet.mobile}${sheet.alternativeMobile ? ` / ${sheet.alternativeMobile}` : ''}`, 62, y + 54);
-      const addr = sheet.eventAddress ? (sheet.eventAddress.length > 36 ? sheet.eventAddress.substring(0, 34) + '…' : sheet.eventAddress) : 'முகவரி: உறுதிசெய்யப்பட்டது';
-      ctx.fillText(`நிகழ்வு இடம்: ${addr}`, 62, y + 80);
-      ctx.fillText(`நிகழ்வு வகை: ${sheet.eventType || 'கேட்டரிங் சுபநிகழ்ச்சி'}`, 62, y + 102);
+      ctx.fillText(`கைப்பேசி எண்: ${sheet.mobile}${sheet.alternativeMobile ? ` / ${sheet.alternativeMobile}` : ''}`, 62, y + 50);
+      addrLines.forEach((aLine, aIdx) => {
+        ctx.fillText(aLine, 62, y + 74 + aIdx * 18);
+      });
+      ctx.fillText(`நிகழ்வு வகை: ${sheet.eventType || 'கேட்டரிங் சுபநிகழ்ச்சி'}`, 62, y + 74 + addrLines.length * 18 + 4);
 
       // Card 2
       const card2X = 45 + colW + 20;
       ctx.fillStyle = '#F8FAFC';
-      ctx.fillRect(card2X, y, colW, 110);
+      ctx.fillRect(card2X, y, colW, cardH);
       ctx.strokeStyle = '#E2E8F0';
-      ctx.lineWidth = 1;
-      ctx.strokeRect(card2X, y, colW, 110);
+      ctx.strokeRect(card2X, y, colW, cardH);
 
       ctx.fillStyle = '#F59E0B';
-      ctx.fillRect(card2X, y, 6, 110);
+      ctx.fillRect(card2X, y, 6, cardH);
 
       ctx.fillStyle = '#1E293B';
       ctx.font = 'bold 15px "Noto Sans Tamil", "Inter", sans-serif';
-      ctx.fillText(`டெலிவரி தேதி: ${formatDate(sheet.orderDate)}${sheet.deliveryTime ? ` (${sheet.deliveryTime})` : ''}`, card2X + 18, y + 28);
+      ctx.fillText(`நிகழ்வு தேதி: ${formatDate(sheet.orderDate)}${sheet.deliveryTime ? ` (${sheet.deliveryTime})` : ''}`, card2X + 18, y + 26);
 
       let guestStr = '—';
       if (sheet.guestCount && sheet.guestCount > 0) {
         guestStr = `${sheet.guestCount} நபர்கள் (Guests)`;
       }
-      ctx.font = '14px "Noto Sans Tamil", "Inter", sans-serif';
+      ctx.font = '13.5px "Noto Sans Tamil", "Inter", sans-serif';
       ctx.fillStyle = '#475569';
-      ctx.fillText(`நபர்கள் எண்ணிக்கை: ${guestStr}`, card2X + 18, y + 54);
-      ctx.fillText(`தயாரிப்பு நிலை: ${sheet.status}`, card2X + 18, y + 80);
-      ctx.fillText(`ஆர்டர் உருவாக்கப்பட்ட தேதி: ${formatDate(sheet.createdAt)}`, card2X + 18, y + 102);
+      ctx.fillText(`நபர்கள் எண்ணிக்கை: ${guestStr}`, card2X + 18, y + 50);
+      ctx.fillText(`தயாரிப்பு நிலை: ${sheet.status}`, card2X + 18, y + 74);
+      ctx.fillText(`ஆர்டர் உருவாக்கப்பட்ட தேதி: ${formatDate(sheet.createdAt)}`, card2X + 18, y + 98);
 
-      y += 110 + 18;
+      y += cardH + 16;
     } else {
       // Compact page header on subsequent pages
       y = renderCompactDocumentHeader({
@@ -445,32 +488,39 @@ async function generateTamilCanvasPDF(
     // ─── FOOD PREPARATION TABLE ─────────────────────────────
     const tableX = 45;
     const tableW = PAGE_WIDTH - 90;
-    const colWidths = [50, 480, 150, 160, 120, tableW - 960]; // total: tableW
+    const colWidths = [52, 370, 145, 145, 138, tableW - 850]; // [52, 370, 145, 145, 138, 300]
 
     // Table Header
     ctx.fillStyle = '#EA580C';
     ctx.fillRect(tableX, y, tableW, 44);
 
-    ctx.fillStyle = '#FFFFFF';
-    ctx.font = 'bold 14px "Noto Sans Tamil", "Inter", sans-serif';
-
     let currX = tableX;
-    ctx.fillText('எண்', currX + 12, y + 28);
-    currX += colWidths[0];
-
-    ctx.fillText('உணவுப் பெயர் (Dish Name)', currX + 12, y + 28);
-    currX += colWidths[1];
-
-    ctx.fillText('வாடிக்கையாளர் அளவு', currX + 10, y + 28);
-    currX += colWidths[2];
-
-    ctx.fillText('தயாரிக்க வேண்டிய அளவு', currX + 10, y + 28);
-    currX += colWidths[3];
-
-    ctx.fillText('அலகு (Unit)', currX + 10, y + 28);
-    currX += colWidths[4];
-
-    ctx.fillText('சமையல் குறிப்பு (Notes)', currX + 12, y + 28);
+    const headerDefs: Array<{ title: string; align: 'left' | 'center' }> = [
+      { title: 'எண்', align: 'center' },
+      { title: 'உணவுப் பெயர் (Dish Name)', align: 'left' },
+      { title: 'வாடிக்கையாளர் அளவு', align: 'center' },
+      { title: 'தயாரிக்க வேண்டிய அளவு', align: 'center' },
+      { title: 'அலகு (Unit)', align: 'center' },
+      { title: 'சமையல் குறிப்பு (Notes)', align: 'left' },
+    ];
+    headerDefs.forEach((h, hIdx) => {
+      const w = colWidths[hIdx];
+      const tx = h.align === 'center' ? currX + w / 2 : currX + 10;
+      drawFittedText(
+        ctx,
+        h.title,
+        tx,
+        y + 27,
+        w - 14,
+        12.5,
+        8.5,
+        '"Noto Sans Tamil", "Inter", sans-serif',
+        'bold',
+        '#FFFFFF',
+        h.align
+      );
+      currX += w;
+    });
 
     y += 44;
 
@@ -498,8 +548,9 @@ async function generateTamilCanvasPDF(
 
       // Col 2: Dish Name
       const maxDishW = colWidths[1] - 20;
-      const tamilName = item.dishNameTa || '';
-      if (includeEnglish && tamilName) {
+      const enDishName = getLocalizedDishName(item.dishId, item.dishName, 'en', item.dishNameTa);
+      const tamilName = getLocalizedDishName(item.dishId, item.dishName, 'ta', item.dishNameTa);
+      if (includeEnglish && tamilName && tamilName !== enDishName) {
         drawFittedText(
           ctx,
           tamilName,
@@ -513,12 +564,21 @@ async function generateTamilCanvasPDF(
           '#0F172A',
           'left'
         );
-        ctx.fillStyle = '#64748B';
-        ctx.font = '12px "Inter", sans-serif';
-        const truncatedEn = item.dishName.length > 32 ? item.dishName.substring(0, 30) + '…' : item.dishName;
-        ctx.fillText(truncatedEn, x + 12, rowY + 36);
+        drawFittedText(
+          ctx,
+          enDishName,
+          x + 12,
+          rowY + 36,
+          maxDishW,
+          12,
+          9.5,
+          '"Inter", sans-serif',
+          'normal',
+          '#64748B',
+          'left'
+        );
       } else {
-        const displayName = tamilName || item.dishName;
+        const displayName = tamilName || enDishName;
         drawFittedText(
           ctx,
           displayName,
@@ -558,21 +618,57 @@ async function generateTamilCanvasPDF(
       ctx.fillText(unitLabel, x + 15, rowY + 28);
       x += colWidths[4];
 
-      // Col 6: Kitchen Notes
-      const notes = item.kitchenNotes || '—';
-      drawFittedText(
-        ctx,
-        notes,
-        x + 10,
-        rowY + 28,
-        colWidths[5] - 20,
-        12,
-        8,
-        '"Noto Sans Tamil", "Inter", sans-serif',
-        'normal',
-        '#64748B',
-        'left'
-      );
+      // Col 6: Kitchen Notes (Wrapped into up to 2 concise fitted lines, never overflowing right border)
+      const notes = localizeOrderItemNotes(item.kitchenNotes, 'ta') || '—';
+      ctx.font = '10.5px "Noto Sans Tamil", "Inter", sans-serif';
+      const noteWrapped = wrapCanvasText(ctx, notes, colWidths[5] - 16);
+      if (noteWrapped.length <= 1) {
+        drawFittedText(
+          ctx,
+          notes,
+          x + 8,
+          rowY + 26,
+          colWidths[5] - 16,
+          11,
+          8,
+          '"Noto Sans Tamil", "Inter", sans-serif',
+          'normal',
+          '#64748B',
+          'left'
+        );
+      } else {
+        const line1 = noteWrapped[0];
+        const line2 =
+          noteWrapped.length > 2
+            ? `${noteWrapped[1]} ${noteWrapped.slice(2).join(' ')}`
+            : noteWrapped[1];
+        drawFittedText(
+          ctx,
+          line1,
+          x + 8,
+          rowY + 18,
+          colWidths[5] - 16,
+          10.5,
+          8,
+          '"Noto Sans Tamil", "Inter", sans-serif',
+          'normal',
+          '#64748B',
+          'left'
+        );
+        drawFittedText(
+          ctx,
+          line2.length > 48 ? `${line2.slice(0, 46)}…` : line2,
+          x + 8,
+          rowY + 34,
+          colWidths[5] - 16,
+          10,
+          7.5,
+          '"Noto Sans Tamil", "Inter", sans-serif',
+          'normal',
+          '#64748B',
+          'left'
+        );
+      }
 
       y += rowHeight;
     });

@@ -5,10 +5,17 @@ import type { Order, KitchenOrderSheet, KitchenSheetItem, KitchenPrepStatus } fr
 import { orderService } from './orderService';
 import { getDishUnitConfig } from '../data/units';
 import { ta } from '../locales/ta';
-import { supabase, isSupabaseConfigured, hasAuthenticatedSession } from '../lib/supabase';
+import { isSupabaseConfigured, hasAuthenticatedSession } from '../lib/supabase';
+import { fetchVerifiedSiteSetting, upsertVerifiedSiteSetting } from './settingsService';
 import { isNormalMeals } from '../data/normalMeals';
+import {
+  getLocalizedDishName,
+  localizeOrderItemNotes,
+} from '../utils/foodLocalization';
+import { formatUnitLabel as sharedFormatUnitLabel } from '../data/units';
 
 const KITCHEN_SHEETS_KEY = 'annapoorna_kitchen_sheets';
+const SITE_SETTING_KITCHEN_SHEETS_KEY = 'kanchi_kitchen_sheets';
 
 export interface KitchenUnitOption {
   value: string;
@@ -20,21 +27,28 @@ export interface KitchenUnitOption {
 }
 
 export const KITCHEN_UNIT_OPTIONS: KitchenUnitOption[] = [
-  { value: 'kg', labelEn: 'Kilograms (kg)', labelTa: 'கிலோகிராம் (kg)', shortEn: 'kg', shortTa: 'கிலோ', allowDecimals: true },
-  { value: 'g', labelEn: 'Grams (g)', labelTa: 'கிராம் (g)', shortEn: 'g', shortTa: 'கிராம்', allowDecimals: false },
+  { value: 'Kilograms', labelEn: 'Kilograms (KG)', labelTa: 'கிலோகிராம் (kg)', shortEn: 'KG', shortTa: 'கிலோ', allowDecimals: true },
+  { value: 'Grams', labelEn: 'Grams (G)', labelTa: 'கிராம் (g)', shortEn: 'G', shortTa: 'கிராம்', allowDecimals: true },
   { value: 'Litres', labelEn: 'Litres (L)', labelTa: 'லிட்டர் (L)', shortEn: 'L', shortTa: 'லிட்டர்', allowDecimals: true },
-  { value: 'ml', labelEn: 'Millilitres (ml)', labelTa: 'மில்லிலிட்டர் (ml)', shortEn: 'ml', shortTa: 'மி.லி', allowDecimals: false },
-  { value: 'Pieces', labelEn: 'Pieces (pcs)', labelTa: 'துண்டுகள் (pcs)', shortEn: 'pcs', shortTa: 'எண்ணிக்கை', allowDecimals: false },
-  { value: 'Cups', labelEn: 'Cups', labelTa: 'கப்புகள்', shortEn: 'cups', shortTa: 'கப்', allowDecimals: false },
-  { value: 'Plates', labelEn: 'Plates', labelTa: 'தட்டுகள்', shortEn: 'plates', shortTa: 'தட்டு', allowDecimals: false },
-  { value: 'Packs', labelEn: 'Packs / Packets', labelTa: 'பாக்கெட்டுகள்', shortEn: 'packs', shortTa: 'பாக்கெட்', allowDecimals: false },
-  { value: 'Trays', labelEn: 'Trays', labelTa: 'டிரேக்கள் (Trays)', shortEn: 'trays', shortTa: 'டிரே', allowDecimals: false },
-  { value: 'Buckets', labelEn: 'Buckets', labelTa: 'வாளிகள் (Buckets)', shortEn: 'buckets', shortTa: 'வாளி', allowDecimals: false },
-  { value: 'Servings', labelEn: 'Servings / Portions', labelTa: 'பங்குகள் (Servings)', shortEn: 'servings', shortTa: 'பங்கு', allowDecimals: false },
+  { value: 'Millilitres', labelEn: 'Millilitres (ML)', labelTa: 'மில்லிலிட்டர் (ml)', shortEn: 'ML', shortTa: 'மி.லி', allowDecimals: true },
+  { value: 'Pieces', labelEn: 'Pieces (Pcs)', labelTa: 'எண்ணிக்கை (Pcs)', shortEn: 'Pcs', shortTa: 'எண்ணிக்கை', allowDecimals: false },
+  { value: 'Guests', labelEn: 'People / Guests', labelTa: 'விருந்தினர்கள்', shortEn: 'Guests', shortTa: 'விருந்தினர்கள்', allowDecimals: false },
+  { value: 'Plates', labelEn: 'Plates', labelTa: 'தட்டுகள்', shortEn: 'Plates', shortTa: 'தட்டு', allowDecimals: false },
+  { value: 'Bottles', labelEn: 'Bottles', labelTa: 'பாட்டில்கள்', shortEn: 'Bottles', shortTa: 'பாட்டில்கள்', allowDecimals: false },
+  { value: 'Meals', labelEn: 'Meals', labelTa: 'சாப்பாடு', shortEn: 'Meals', shortTa: 'சாப்பாடு', allowDecimals: false },
+  { value: 'Cups', labelEn: 'Cups', labelTa: 'கப்புகள்', shortEn: 'Cups', shortTa: 'கப்', allowDecimals: false },
+  { value: 'Packs', labelEn: 'Packs / Packets', labelTa: 'பாக்கெட்டுகள்', shortEn: 'Pkts', shortTa: 'பாக்கெட்', allowDecimals: false },
+  { value: 'Trays', labelEn: 'Trays', labelTa: 'டிரேக்கள் (Trays)', shortEn: 'Trays', shortTa: 'டிரே', allowDecimals: false },
+  { value: 'Buckets', labelEn: 'Buckets', labelTa: 'வாளிகள் (Buckets)', shortEn: 'Buckets', shortTa: 'வாளி', allowDecimals: false },
+  { value: 'Servings', labelEn: 'Servings / Portions', labelTa: 'பங்குகள் (Servings)', shortEn: 'Servings', shortTa: 'பங்கு', allowDecimals: false },
   { value: 'Custom', labelEn: 'Other Custom Unit…', labelTa: 'மற்ற தனிப்பயன் அலகு…', shortEn: '', shortTa: '', allowDecimals: true },
 ];
 
 export function getTamilDishName(dishName: string, dishId?: string): string {
+  const translated = getLocalizedDishName(dishId, dishName, 'ta');
+  if (translated && /[\u0B80-\u0BFF]/.test(translated)) {
+    return translated;
+  }
   if (ta.dishTranslationsByEnglishName?.[dishName]) {
     return ta.dishTranslationsByEnglishName[dishName];
   }
@@ -51,39 +65,29 @@ export function formatUnitLabel(unit: string, isTamil = false): string {
   if (match) {
     return isTamil ? match.shortTa || match.labelTa : match.shortEn || match.labelEn;
   }
-  return unit;
+  return sharedFormatUnitLabel(unit, isTamil);
 }
 
 export const kitchenSheetService = {
   /**
-   * Synchronize kitchen sheets from Supabase
+   * Synchronize kitchen sheet preparation overrides from verified `site_settings`
+   * (zero 404 queries on unmigrated `kitchen_sheets` table; order items stay in `orders` + `order_items`).
    */
   async syncFromSupabase(): Promise<void> {
     if (!(await hasAuthenticatedSession())) return;
 
     try {
-      const { data, error } = await supabase.from('kitchen_sheets').select('*');
-      if (!error && Array.isArray(data) && data.length > 0) {
-        const mapped: KitchenOrderSheet[] = data.map((row) => ({
-          id: row.id,
-          orderId: row.order_id,
-          customerName: row.customer_name,
-          mobile: row.mobile,
-          alternativeMobile: row.alternative_mobile || undefined,
-          eventAddress: row.event_address || undefined,
-          eventType: row.event_type || undefined,
-          orderDate: row.order_date,
-          deliveryTime: row.delivery_time || undefined,
-          guestCount: row.guest_count ?? null,
-          items: Array.isArray(row.items) ? row.items : [],
-          status: row.status as KitchenPrepStatus,
-          cookingInstructions: row.cooking_instructions || '',
-          chefNotes: row.chef_notes || '',
-          pdfLanguage: row.pdf_language || 'both',
-          createdAt: row.created_at,
-          updatedAt: row.updated_at,
-        }));
-        localStorage.setItem(KITCHEN_SHEETS_KEY, JSON.stringify(mapped));
+      const remoteSheets = await fetchVerifiedSiteSetting<KitchenOrderSheet[]>(SITE_SETTING_KITCHEN_SHEETS_KEY);
+      if (Array.isArray(remoteSheets)) {
+        const local = this.getAll();
+        const mergedMap = new Map<string, KitchenOrderSheet>();
+        local.forEach((s) => {
+          if (s?.orderId) mergedMap.set(s.orderId, s);
+        });
+        remoteSheets.forEach((s) => {
+          if (s?.orderId) mergedMap.set(s.orderId, s);
+        });
+        localStorage.setItem(KITCHEN_SHEETS_KEY, JSON.stringify(Array.from(mergedMap.values())));
       }
     } catch (err) {
       console.warn('Kitchen sheets sync error:', err);
@@ -104,9 +108,6 @@ export const kitchenSheetService = {
 
   getOrCreateForOrder(order: Order, defaultLang: 'en' | 'ta' = 'en'): KitchenOrderSheet {
     const existing = this.getByOrderId(order.id);
-    if (existing) {
-      return existing;
-    }
 
     const items: KitchenSheetItem[] = [];
     const processedDishIds = new Set<string>();
@@ -126,23 +127,38 @@ export const kitchenSheetService = {
       const customerUnit = isNormal ? 'Plates' : (item.unit ?? matchedFq?.unit ?? '');
 
       const unitCfg = getDishUnitConfig(item.categoryId);
-      const chosenUnit = customerUnit || unitCfg.defaultUnit || 'kg';
+      const chosenUnit = customerUnit || unitCfg.defaultUnit || 'Kilograms';
 
       const defaultNotes = isNormal
-        ? `NORMAL MEALS – ${customerQty} PLATES. Required Items: Rice, Sambar, Kootu, Rasam, Vatha Kuzhambu, Buttermilk, Poriyal, Pickle, Appalam`
-        : (item.notes || matchedFq?.note || '');
+        ? localizeOrderItemNotes(
+            item.notes ||
+              'Included: Rice, Sambar, Kootu, Tomato Rasam, Vatha Kuzhambu, Buttermilk, Poriyal, Pickle, Appalam',
+            defaultLang
+          ) || ''
+        : localizeOrderItemNotes(item.notes || matchedFq?.note, defaultLang) || '';
+
+      const existingItem = existing?.items?.find(
+        (ei) => ei.dishId === (item.dishId || `dish-${index + 1}`) || ei.dishName === item.dishName
+      );
 
       items.push({
-        id: `kos-item-${index + 1}-${Date.now()}`,
+        id: existingItem?.id || `kos-item-${index + 1}-${Date.now()}`,
         dishId: item.dishId || `dish-${index + 1}`,
-        dishName: isNormal ? 'Normal Meals' : item.dishName,
-        dishNameTa: isNormal ? 'சாதாரண சாப்பாடு' : getTamilDishName(item.dishName, item.dishId),
+        dishName: getLocalizedDishName(item.dishId, item.dishName, 'en', item.dishNameTa),
+        dishNameTa: getLocalizedDishName(item.dishId, item.dishName, 'ta', item.dishNameTa),
         customerQuantity: customerQty,
         customerUnit: customerUnit,
-        prepQuantity: customerQty !== null ? customerQty : '',
-        unit: chosenUnit,
-        isCustomUnit: !KITCHEN_UNIT_OPTIONS.some((u) => u.value.toLowerCase() === chosenUnit.toLowerCase()),
-        kitchenNotes: item.notes || defaultNotes,
+        prepQuantity:
+          existingItem?.prepQuantity !== undefined && existingItem?.prepQuantity !== ''
+            ? existingItem.prepQuantity
+            : customerQty !== null
+            ? customerQty
+            : '',
+        unit: existingItem?.unit || chosenUnit,
+        isCustomUnit: !KITCHEN_UNIT_OPTIONS.some(
+          (u) => u.value.toLowerCase() === (existingItem?.unit || chosenUnit).toLowerCase()
+        ),
+        kitchenNotes: existingItem?.kitchenNotes || defaultNotes,
       });
     });
 
@@ -150,20 +166,47 @@ export const kitchenSheetService = {
       order.foodQuantities.forEach((fq, idx) => {
         if (!processedDishIds.has(fq.dishId) && !processedDishIds.has(fq.dishName)) {
           processedDishIds.add(fq.dishId || fq.dishName);
+          const existingExtra = existing?.items?.find(
+            (ei) => ei.dishId === fq.dishId || ei.dishName === fq.dishName
+          );
           items.push({
-            id: `kos-item-extra-${idx + 1}-${Date.now()}`,
+            id: existingExtra?.id || `kos-item-extra-${idx + 1}-${Date.now()}`,
             dishId: fq.dishId || `dish-extra-${idx + 1}`,
-            dishName: fq.dishName,
-            dishNameTa: getTamilDishName(fq.dishName, fq.dishId),
+            dishName: getLocalizedDishName(fq.dishId, fq.dishName, 'en'),
+            dishNameTa: getLocalizedDishName(fq.dishId, fq.dishName, 'ta'),
             customerQuantity: fq.quantity,
             customerUnit: fq.unit,
-            prepQuantity: fq.quantity,
-            unit: fq.unit || 'kg',
-            isCustomUnit: !KITCHEN_UNIT_OPTIONS.some((u) => u.value.toLowerCase() === (fq.unit || '').toLowerCase()),
-            kitchenNotes: fq.note || '',
+            prepQuantity:
+              existingExtra?.prepQuantity !== undefined && existingExtra?.prepQuantity !== ''
+                ? existingExtra.prepQuantity
+                : fq.quantity,
+            unit: existingExtra?.unit || fq.unit || 'Kilograms',
+            isCustomUnit: !KITCHEN_UNIT_OPTIONS.some(
+              (u) => u.value.toLowerCase() === (fq.unit || '').toLowerCase()
+            ),
+            kitchenNotes: existingExtra?.kitchenNotes || fq.note || '',
           });
         }
       });
+    }
+
+    if (existing) {
+      return {
+        ...existing,
+        customerName: order.customerName,
+        mobile: order.mobile,
+        alternativeMobile: order.alternativeMobile,
+        cateringLocation: order.cateringLocation,
+        eventAddress: order.eventAddress,
+        city: order.city,
+        pinCode: order.pinCode,
+        landmark: order.landmark,
+        eventType: order.eventType,
+        orderDate: order.orderDate,
+        deliveryTime: order.deliveryTime,
+        guestCount: order.guestCount,
+        items: items.length > 0 ? items : existing.items,
+      };
     }
 
     const now = new Date().toISOString();
@@ -173,7 +216,11 @@ export const kitchenSheetService = {
       customerName: order.customerName,
       mobile: order.mobile,
       alternativeMobile: order.alternativeMobile,
+      cateringLocation: order.cateringLocation,
       eventAddress: order.eventAddress,
+      city: order.city,
+      pinCode: order.pinCode,
+      landmark: order.landmark,
       eventType: order.eventType,
       orderDate: order.orderDate,
       deliveryTime: order.deliveryTime,
@@ -209,32 +256,15 @@ export const kitchenSheetService = {
     try {
       const order = orderService.getById(sheet.orderId);
       if (order && order.kitchenSheetStatus !== sheet.status) {
-        orderService.update(sheet.orderId, { kitchenSheetStatus: sheet.status });
+        orderService.update(sheet.orderId, { kitchenSheetStatus: sheet.status }).catch(() => {});
       }
     } catch {
       // safe fallback
     }
 
-    // Persist to Supabase
+    // Persist to Supabase site_settings cleanly
     if (isSupabaseConfigured) {
-      supabase.from('kitchen_sheets').upsert({
-        id: updatedSheet.id,
-        order_id: updatedSheet.orderId,
-        customer_name: updatedSheet.customerName,
-        mobile: updatedSheet.mobile,
-        alternative_mobile: updatedSheet.alternativeMobile || null,
-        event_address: updatedSheet.eventAddress || null,
-        event_type: updatedSheet.eventType || null,
-        order_date: updatedSheet.orderDate,
-        delivery_time: updatedSheet.deliveryTime || null,
-        guest_count: updatedSheet.guestCount,
-        items: updatedSheet.items,
-        status: updatedSheet.status,
-        cooking_instructions: updatedSheet.cookingInstructions || null,
-        chef_notes: updatedSheet.chefNotes || null,
-        pdf_language: updatedSheet.pdfLanguage,
-        updated_at: updatedSheet.updatedAt,
-      }, { onConflict: 'order_id' }).then(() => {}, () => {});
+      upsertVerifiedSiteSetting(SITE_SETTING_KITCHEN_SHEETS_KEY, sheets).catch(() => {});
     }
 
     return updatedSheet;
@@ -258,7 +288,7 @@ export const kitchenSheetService = {
     localStorage.setItem(KITCHEN_SHEETS_KEY, JSON.stringify(sheets));
 
     if (isSupabaseConfigured) {
-      supabase.from('kitchen_sheets').delete().eq('order_id', orderId).then(() => {}, () => {});
+      upsertVerifiedSiteSetting(SITE_SETTING_KITCHEN_SHEETS_KEY, sheets).catch(() => {});
     }
   },
 };

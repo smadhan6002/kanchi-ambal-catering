@@ -8,6 +8,7 @@ import { customerService } from '../services/customerService';
 import { messageService } from '../services/messageService';
 import type { OrderItem } from '../types/admin';
 import { isNormalMeals, NORMAL_MEALS_DEFAULT_ITEMS } from '../data/normalMeals';
+import { resolveDishCategoryId } from '../utils/foodLocalization';
 
 interface InquiryFormModalProps {
   isOpen: boolean;
@@ -16,15 +17,20 @@ interface InquiryFormModalProps {
 
 export const InquiryFormModal: React.FC<InquiryFormModalProps> = ({ isOpen, onClose }) => {
   const { cartItems, guestCount, foodQuantities, clearCart } = useCart();
-  const { t } = useLanguage();
+  const { t, lang } = useLanguage();
+  const isTa = lang === 'ta';
 
   const [formData, setFormData] = useState({
     name: '',
     phone: '',
+    cateringLocation: '',
     eventAddress: '',
+    city: '',
+    pinCode: '',
+    landmark: '',
     eventType: '',
     eventDate: '',
-    notes: ''
+    notes: '',
   });
 
   const [orderId, setOrderId] = useState<string | null>(null);
@@ -35,13 +41,17 @@ export const InquiryFormModal: React.FC<InquiryFormModalProps> = ({ isOpen, onCl
 
   if (!isOpen) return null;
 
-  const handleChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    setFormData(prev => ({
+  const handleChange = (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+    setFormData((prev) => ({
       ...prev,
-      [e.target.name]: e.target.value
+      [e.target.name]: e.target.value,
     }));
     if (errors[e.target.name]) {
-      setErrors(prev => { const n = { ...prev }; delete n[e.target.name]; return n; });
+      setErrors((prev) => {
+        const n = { ...prev };
+        delete n[e.target.name];
+        return n;
+      });
     }
   };
 
@@ -63,31 +73,44 @@ export const InquiryFormModal: React.FC<InquiryFormModalProps> = ({ isOpen, onCl
     setSubmitError(null);
 
     try {
-      // Map cart items into snapshot order items with full customization breakdown
+      // Map cart items into canonical bilingual snapshot order items
       const orderItems: OrderItem[] = cartItems.map((item) => {
+        const itemKey = item.cartItemId || item.id;
+        const fqMatch =
+          foodQuantities.find((q) => q.dishId === itemKey) ||
+          foodQuantities.find((q) => q.dishId === item.id);
+
         let notes: string | undefined = undefined;
-        let quantity: number | undefined = undefined;
-        let unit: string | undefined = undefined;
+        let quantity: number | undefined = fqMatch ? fqMatch.quantity : undefined;
+        let unit: string | undefined = fqMatch ? fqMatch.unit : undefined;
+        let dishName = item.name;
+        const resolvedCatId = resolveDishCategoryId(item.id, item.name, item.categoryId);
 
         if (isNormalMeals(item.id) || isNormalMeals(item.name)) {
-          const plates = item.plateQuantity || 1;
+          const plates = fqMatch?.quantity || item.plateQuantity || 1;
           quantity = plates;
-          unit = 'Plates';
-          const names = NORMAL_MEALS_DEFAULT_ITEMS
-            .map((d, idx) => `${idx + 1}. ${t.lang === 'ta' ? d.dishNameTa : d.dishName}`)
-            .join(', ');
-          notes = `NORMAL MEALS – ${plates} PLATES. Included Items: ${names}`;
+          unit = fqMatch?.unit || 'Plates';
+          const names = NORMAL_MEALS_DEFAULT_ITEMS.map((d) => d.dishName).join(', ');
+          notes = `Included: ${names}`;
         } else if (item.customization && item.customization.selectedItems.length > 0) {
-          const names = item.customization.selectedItems
-            .map((d) => (t.lang === 'ta' && d.dishNameTa ? d.dishNameTa : d.dishName))
-            .join(', ');
-          notes = `Customized (${item.customization.selectedItems.length} items): ${names}`;
+          dishName = 'Customized Banana Leaf Meals';
+          const byGroup = new Map<string, string[]>();
+          item.customization.selectedItems.forEach((sel) => {
+            const grp = sel.groupName || 'Selected Items';
+            if (!byGroup.has(grp)) byGroup.set(grp, []);
+            byGroup.get(grp)!.push(sel.dishName);
+          });
+          notes =
+            'Includes: ' +
+            Array.from(byGroup.entries())
+              .map(([grp, list]) => `${grp}: ${list.join(', ')}`)
+              .join(' | ');
         }
 
         return {
           dishId: item.id,
-          dishName: item.name,   // snapshot — safe even if dish is later renamed/deleted
-          categoryId: item.categoryId,
+          dishName,
+          categoryId: resolvedCatId,
           quantity,
           unit,
           notes,
@@ -97,26 +120,28 @@ export const InquiryFormModal: React.FC<InquiryFormModalProps> = ({ isOpen, onCl
       const normalMealItem = cartItems.find((i) => isNormalMeals(i.id) || isNormalMeals(i.name));
       const effectiveGuestCount = guestCount ?? (normalMealItem?.plateQuantity || null);
 
-      // Find or create customer record
       const customer = customerService.findOrCreateFromOrder({
         customerName: formData.name.trim(),
         mobile: formData.phone.replace(/\s/g, ''),
         notes: formData.notes.trim() || undefined,
-        preferredLanguage: t.lang === 'ta' ? 'ta' : 'en',
+        preferredLanguage: isTa ? 'ta' : 'en',
       });
 
-      // Save order permanently to Supabase
       const order = await orderService.create({
         customerId: customer.id,
         customerName: formData.name.trim(),
         mobile: formData.phone.replace(/\s/g, ''),
         orderSource: 'Website',
+        cateringLocation: formData.cateringLocation.trim() || undefined,
         eventAddress: formData.eventAddress.trim(),
-        eventType: formData.eventType.trim(),
+        city: formData.city.trim() || undefined,
+        pinCode: formData.pinCode.trim() || undefined,
+        landmark: formData.landmark.trim() || undefined,
+        eventType: formData.eventType.trim() || undefined,
         orderDate: formData.eventDate,
         items: orderItems,
         guestCount: effectiveGuestCount,
-        foodQuantities, // Include food quantities in the order
+        foodQuantities,
         totalAmount: 0,
         advanceAmount: 0,
         balancePaid: 0,
@@ -125,21 +150,32 @@ export const InquiryFormModal: React.FC<InquiryFormModalProps> = ({ isOpen, onCl
         notes: formData.notes.trim(),
       });
 
-      // Also record in customer_messages table
-      messageService.submitMessage({
-        customerName: formData.name.trim(),
-        phone: formData.phone.replace(/\s/g, ''),
-        eventType: formData.eventType.trim(),
-        eventDate: formData.eventDate,
-        guestCount: guestCount || undefined,
-        message: formData.notes.trim() || `Website inquiry for ${formData.eventType || 'Event'} at ${formData.eventAddress.trim()}`,
-      }).catch((e) => console.warn('Customer message record error:', e));
+      const fullVenueSummary = [
+        formData.cateringLocation.trim(),
+        formData.eventAddress.trim(),
+        formData.city.trim(),
+        formData.pinCode.trim(),
+      ]
+        .filter(Boolean)
+        .join(', ');
+
+      messageService
+        .submitMessage({
+          customerName: formData.name.trim(),
+          phone: formData.phone.replace(/\s/g, ''),
+          eventType: formData.eventType.trim(),
+          eventDate: formData.eventDate,
+          guestCount: guestCount || undefined,
+          message:
+            formData.notes.trim() ||
+            `Website inquiry for ${formData.eventType || 'Event'} at ${fullVenueSummary}`,
+        })
+        .catch((e) => console.warn('Customer message record error:', e));
 
       const displayNum = order.orderNumber || order.id;
       setOrderId(displayNum);
       setSubmitted(true);
 
-      // Send via WhatsApp
       const url = generateWhatsAppLink(order, t);
       window.open(url, '_blank');
 
@@ -147,7 +183,7 @@ export const InquiryFormModal: React.FC<InquiryFormModalProps> = ({ isOpen, onCl
     } catch (err: any) {
       console.error('Order submission error:', err);
       setSubmitError(
-        t.lang === 'ta'
+        isTa
           ? `ஆர்டரைச் சேமிப்பதில் பிழை ஏற்பட்டது: ${err.message || 'மீண்டும் முயற்சிக்கவும்.'}`
           : `Failed to save order to database: ${err.message || 'Please check your connection and try again.'}`
       );
@@ -165,9 +201,7 @@ export const InquiryFormModal: React.FC<InquiryFormModalProps> = ({ isOpen, onCl
             <Check size={28} className="text-green-600" />
           </div>
           <h2 className="text-xl font-bold text-slate-900 mb-2">{t.orderPlaced}</h2>
-          <p className="text-slate-600 text-sm mb-4">
-            {t.orderSuccess}
-          </p>
+          <p className="text-slate-600 text-sm mb-4">{t.orderSuccess}</p>
           <div className="bg-orange-50 border border-orange-200 rounded-xl px-4 py-3 mb-6">
             <p className="text-xs text-primary font-semibold">{t.yourOrderId}</p>
             <p className="text-xl font-bold text-slate-900 mt-0.5">{orderId}</p>
@@ -185,26 +219,21 @@ export const InquiryFormModal: React.FC<InquiryFormModalProps> = ({ isOpen, onCl
 
   return (
     <div className="fixed inset-0 z-[60] flex items-center justify-center p-4 sm:p-6">
-      {/* Backdrop */}
-      <div
-        className="absolute inset-0 bg-slate-900/40 backdrop-blur-sm"
-        onClick={onClose}
-      />
+      <div className="absolute inset-0 bg-slate-900/40 backdrop-blur-sm" onClick={onClose} />
 
-      {/* Modal */}
       <div className="relative bg-white rounded-xl shadow-2xl w-full max-w-md p-5 sm:p-6 overflow-y-auto max-h-[90vh] mx-auto">
-        <div className="flex items-center justify-between mb-6">
+        <div className="flex items-center justify-between mb-5">
           <h2 className="text-xl font-bold text-blue-950">{t.yourDetails}</h2>
           <button
             onClick={onClose}
-            className="text-blue-400 hover:text-blue-700 transition-colors p-2 -mr-2"
+            className="text-blue-400 hover:text-blue-700 transition-colors p-2 -mr-2 cursor-pointer"
             aria-label="Close form"
           >
             <X size={24} />
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} className="space-y-4" noValidate>
+        <form onSubmit={handleSubmit} className="space-y-3.5" noValidate>
           <div>
             <label className="block text-sm font-semibold text-blue-900 mb-1">{t.name} *</label>
             <input
@@ -212,7 +241,9 @@ export const InquiryFormModal: React.FC<InquiryFormModalProps> = ({ isOpen, onCl
               name="name"
               value={formData.name}
               onChange={handleChange}
-              className={`w-full px-3 py-2 border rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/50 ${errors.name ? 'border-red-400' : 'border-gray-300'}`}
+              className={`w-full px-3 py-2 border rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/50 ${
+                errors.name ? 'border-red-400' : 'border-gray-300'
+              }`}
             />
             {errors.name && <p className="text-red-500 text-xs mt-1">{errors.name}</p>}
           </div>
@@ -224,55 +255,133 @@ export const InquiryFormModal: React.FC<InquiryFormModalProps> = ({ isOpen, onCl
               name="phone"
               value={formData.phone}
               onChange={handleChange}
-              className={`w-full px-3 py-2 border rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/50 ${errors.phone ? 'border-red-400' : 'border-gray-300'}`}
+              className={`w-full px-3 py-2 border rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/50 ${
+                errors.phone ? 'border-red-400' : 'border-gray-300'
+              }`}
               placeholder={t.phonePlaceholder}
             />
             {errors.phone && <p className="text-red-500 text-xs mt-1">{errors.phone}</p>}
           </div>
 
           <div>
-            <label className="block text-sm font-semibold text-blue-900 mb-1">{t.eventAddress} *</label>
+            <label className="block text-sm font-semibold text-blue-900 mb-1">
+              {t.cateringLocation}
+            </label>
             <input
               type="text"
-              name="eventAddress"
-              value={formData.eventAddress}
+              name="cateringLocation"
+              value={formData.cateringLocation}
               onChange={handleChange}
-              className={`w-full px-3 py-2 border rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/50 ${errors.eventAddress ? 'border-red-400' : 'border-gray-300'}`}
-            />
-            {errors.eventAddress && <p className="text-red-500 text-xs mt-1">{errors.eventAddress}</p>}
-          </div>
-
-          <div>
-            <label className="block text-sm font-semibold text-blue-900 mb-1">{t.eventType}</label>
-            <input
-              type="text"
-              name="eventType"
-              value={formData.eventType}
-              onChange={handleChange}
+              placeholder={t.cateringLocationPlaceholder}
               className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/50"
             />
           </div>
 
           <div>
-            <label className="block text-sm font-semibold text-blue-900 mb-1">{t.eventDate} *</label>
+            <label className="block text-sm font-semibold text-blue-900 mb-1">
+              {t.eventAddress} *
+            </label>
             <input
-              type="date"
-              name="eventDate"
-              value={formData.eventDate}
+              type="text"
+              name="eventAddress"
+              value={formData.eventAddress}
               onChange={handleChange}
-              min={new Date().toISOString().split('T')[0]}
-              className={`w-full px-3 py-2 border rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/50 ${errors.eventDate ? 'border-red-400' : 'border-gray-300'}`}
+              placeholder={t.cateringAddressPlaceholder}
+              className={`w-full px-3 py-2 border rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/50 ${
+                errors.eventAddress ? 'border-red-400' : 'border-gray-300'
+              }`}
             />
-            {errors.eventDate && <p className="text-red-500 text-xs mt-1">{errors.eventDate}</p>}
+            {errors.eventAddress && (
+              <p className="text-red-500 text-xs mt-1">{errors.eventAddress}</p>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block text-sm font-semibold text-blue-900 mb-1">
+                {t.cityLabel}
+              </label>
+              <input
+                type="text"
+                name="city"
+                value={formData.city}
+                onChange={handleChange}
+                placeholder={t.cityPlaceholder}
+                className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/50"
+              />
+            </div>
+            <div>
+              <label className="block text-sm font-semibold text-blue-900 mb-1">
+                {t.pinCodeLabel}
+              </label>
+              <input
+                type="text"
+                name="pinCode"
+                value={formData.pinCode}
+                onChange={handleChange}
+                maxLength={10}
+                placeholder="631501"
+                className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/50"
+              />
+            </div>
           </div>
 
           <div>
-            <label className="block text-sm font-semibold text-blue-900 mb-1">{t.additionalNotes}</label>
+            <label className="block text-sm font-semibold text-blue-900 mb-1">
+              {t.landmarkLabel}
+            </label>
+            <input
+              type="text"
+              name="landmark"
+              value={formData.landmark}
+              onChange={handleChange}
+              className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/50"
+            />
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block text-sm font-semibold text-blue-900 mb-1">
+                {t.eventType}
+              </label>
+              <input
+                type="text"
+                name="eventType"
+                value={formData.eventType}
+                onChange={handleChange}
+                className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/50"
+              />
+            </div>
+
+            <div>
+              <label className="block text-sm font-semibold text-blue-900 mb-1">
+                {t.eventDate} *
+              </label>
+              <input
+                type="date"
+                name="eventDate"
+                value={formData.eventDate}
+                onChange={handleChange}
+                min={new Date().toISOString().split('T')[0]}
+                className={`w-full px-3 py-2 border rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/50 ${
+                  errors.eventDate ? 'border-red-400' : 'border-gray-300'
+                }`}
+              />
+              {errors.eventDate && (
+                <p className="text-red-500 text-xs mt-1">{errors.eventDate}</p>
+              )}
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-sm font-semibold text-blue-900 mb-1">
+              {t.additionalNotes}
+            </label>
             <textarea
               name="notes"
               value={formData.notes}
-              onChange={(e) => handleChange(e as unknown as React.ChangeEvent<HTMLInputElement>)}
-              rows={3}
+              onChange={handleChange}
+              rows={2}
               className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/50 resize-none"
               placeholder={t.notePlaceholder}
             />
@@ -280,7 +389,9 @@ export const InquiryFormModal: React.FC<InquiryFormModalProps> = ({ isOpen, onCl
 
           {submitError && (
             <div className="bg-red-50 border border-red-200 text-red-700 px-4 py-3 rounded-xl text-xs sm:text-sm">
-              <p className="font-semibold">{t.lang === 'ta' ? 'ஆர்டர் சேமிப்பில் பிழை:' : 'Order submission error:'}</p>
+              <p className="font-semibold">
+                {isTa ? 'ஆர்டர் சேமிப்பில் பிழை:' : 'Order submission error:'}
+              </p>
               <p className="mt-0.5">{submitError}</p>
             </div>
           )}
@@ -292,7 +403,9 @@ export const InquiryFormModal: React.FC<InquiryFormModalProps> = ({ isOpen, onCl
               className="w-full bg-primary hover:bg-[#c2410c] disabled:bg-orange-300 text-white py-3.5 rounded-xl font-bold transition-all shadow-md hover:shadow-lg cursor-pointer mt-2 flex items-center justify-center gap-2"
             >
               {isSubmitting ? (
-                <span>{t.lang === 'ta' ? 'பதிவாகிறது...' : 'Saving to Database & Opening WhatsApp...'}</span>
+                <span>
+                  {isTa ? 'பதிவாகிறது...' : 'Saving to Database & Opening WhatsApp...'}
+                </span>
               ) : (
                 <span>{t.sendWhatsApp}</span>
               )}
@@ -303,4 +416,3 @@ export const InquiryFormModal: React.FC<InquiryFormModalProps> = ({ isOpen, onCl
     </div>
   );
 };
-

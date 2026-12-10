@@ -12,7 +12,12 @@ const BananaLeafCustomizerModal = lazy(() =>
 
 function isBananaLeafDish(dishIdOrName: string): boolean {
   const clean = (dishIdOrName || '').trim().toLowerCase();
-  return clean === 'ms1' || clean === 'banana leaf meals' || clean === 'பனானா லீஃப் மீல்ஸ்';
+  return (
+    clean === 'ms1' ||
+    clean === 'banana leaf meals' ||
+    clean === 'வாழை இலை சாப்பாடு' ||
+    clean === 'பனானா லீஃப் மீல்ஸ்'
+  );
 }
 
 interface MenuItemCardProps {

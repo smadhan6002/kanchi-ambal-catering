@@ -21,6 +21,7 @@ import {
   formatUnitLabel,
   getTamilDishName,
 } from '../../services/kitchenSheetService';
+import { getLocalizedDishName, localizeOrderItemNotes } from '../../utils/foodLocalization';
 import { generateKitchenSheetPDF } from '../../utils/generateKitchenSheetPDF';
 import { siteConfig } from '../../config/site';
 import { useLanguage } from '../../context/LanguageContext';
@@ -439,10 +440,26 @@ export const KitchenOrderSheetModal: React.FC<KitchenOrderSheetModalProps> = ({
                       {sheet.guestCount && sheet.guestCount > 0 ? `${sheet.guestCount} Guests` : 'Not Specified'}
                     </strong>
                   </div>
-                  {sheet.eventAddress && (
-                    <div className="col-span-2 sm:col-span-4 pt-2 border-t border-slate-100">
-                      <span className="text-slate-400 block mb-0.5">Delivery Address:</span>
-                      <p className="text-slate-800 font-medium">{sheet.eventAddress}</p>
+                  {(sheet.cateringLocation || sheet.eventAddress || sheet.city || sheet.landmark) && (
+                    <div className="col-span-2 sm:col-span-4 pt-2 border-t border-slate-100 space-y-0.5">
+                      <span className="text-slate-400 block mb-0.5">
+                        {isTa ? 'கேட்டரிங் நடைபெறும் இடம் & முகவரி:' : 'Catering Location & Address:'}
+                      </span>
+                      {sheet.cateringLocation && (
+                        <p className="text-slate-900 font-bold">{sheet.cateringLocation}</p>
+                      )}
+                      {(sheet.eventAddress || sheet.city || sheet.pinCode) && (
+                        <p className="text-slate-800 font-medium">
+                          {[sheet.eventAddress, sheet.city, sheet.pinCode ? `PIN: ${sheet.pinCode}` : '']
+                            .filter(Boolean)
+                            .join(', ')}
+                        </p>
+                      )}
+                      {sheet.landmark && (
+                        <p className="text-xs text-slate-500">
+                          {isTa ? 'அடையாளம்:' : 'Landmark:'} {sheet.landmark}
+                        </p>
+                      )}
                     </div>
                   )}
                 </div>
@@ -507,14 +524,31 @@ export const KitchenOrderSheetModal: React.FC<KitchenOrderSheetModalProps> = ({
                               <td className="py-3 px-4">
                                 <input
                                   type="text"
-                                  value={item.dishName}
-                                  onChange={(e) => updateItem(item.id, { dishName: e.target.value })}
+                                  value={
+                                    isTa
+                                      ? getLocalizedDishName(item.dishId, item.dishName, 'ta', item.dishNameTa)
+                                      : item.dishName
+                                  }
+                                  onChange={(e) =>
+                                    updateItem(
+                                      item.id,
+                                      isTa
+                                        ? { dishNameTa: e.target.value }
+                                        : { dishName: e.target.value }
+                                    )
+                                  }
                                   className="w-full font-semibold text-slate-900 bg-transparent border-b border-transparent hover:border-slate-300 focus:border-primary focus:outline-none py-1"
                                 />
-                                {item.dishNameTa && (
+                                {isTa ? (
                                   <span className="text-[11px] text-slate-500 block font-normal">
-                                    {item.dishNameTa}
+                                    {item.dishName}
                                   </span>
+                                ) : (
+                                  (item.dishNameTa || getTamilDishName(item.dishName, item.dishId)) && (
+                                    <span className="text-[11px] text-slate-500 block font-normal">
+                                      {item.dishNameTa || getTamilDishName(item.dishName, item.dishId)}
+                                    </span>
+                                  )
                                 )}
                               </td>
 
@@ -692,10 +726,24 @@ export const KitchenOrderSheetModal: React.FC<KitchenOrderSheetModalProps> = ({
                           : 'Kg-based / Custom order'}
                       </strong>
                     </div>
-                    {sheet.eventAddress && (
-                      <div className="col-span-2 pt-2 border-t border-slate-200/60">
-                        <span className="text-slate-400 block">Delivery Address:</span>
-                        <p className="text-slate-800 font-medium">{sheet.eventAddress}</p>
+                    {(sheet.cateringLocation || sheet.eventAddress || sheet.city || sheet.landmark) && (
+                      <div className="col-span-2 pt-2 border-t border-slate-200/60 space-y-0.5">
+                        <span className="text-slate-400 block">
+                          {selectedLanguage === 'ta' ? 'கேட்டரிங் இடம் & முகவரி:' : 'Catering Location & Address:'}
+                        </span>
+                        {sheet.cateringLocation && (
+                          <p className="text-slate-900 font-bold">{sheet.cateringLocation}</p>
+                        )}
+                        {(sheet.eventAddress || sheet.city || sheet.pinCode) && (
+                          <p className="text-slate-800 font-medium">
+                            {[sheet.eventAddress, sheet.city, sheet.pinCode ? `PIN: ${sheet.pinCode}` : '']
+                              .filter(Boolean)
+                              .join(', ')}
+                          </p>
+                        )}
+                        {sheet.landmark && (
+                          <p className="text-xs text-slate-500">Landmark: {sheet.landmark}</p>
+                        )}
                       </div>
                     )}
                   </div>
@@ -720,12 +768,18 @@ export const KitchenOrderSheetModal: React.FC<KitchenOrderSheetModalProps> = ({
                               ? `${item.customerQuantity} ${item.customerUnit || item.unit}`
                               : '—';
 
+                          const enName = getLocalizedDishName(item.dishId, item.dishName, 'en');
+                          const taName = item.dishNameTa || getLocalizedDishName(item.dishId, item.dishName, 'ta');
                           const displayName =
-                            selectedLanguage === 'ta' && item.dishNameTa
-                              ? item.dishNameTa
-                              : selectedLanguage === 'both' && item.dishNameTa
-                              ? `${item.dishName} (${item.dishNameTa})`
-                              : item.dishName;
+                            selectedLanguage === 'ta'
+                              ? taName || enName
+                              : selectedLanguage === 'both' && taName && taName !== enName
+                              ? `${enName} (${taName})`
+                              : enName;
+                          const localNotes = localizeOrderItemNotes(
+                            item.kitchenNotes,
+                            selectedLanguage === 'ta' ? 'ta' : 'en'
+                          );
 
                           return (
                             <tr key={item.id} className={i % 2 === 0 ? 'bg-white' : 'bg-slate-50'}>
@@ -739,7 +793,7 @@ export const KitchenOrderSheetModal: React.FC<KitchenOrderSheetModalProps> = ({
                                 {formatUnitLabel(item.unit, selectedLanguage === 'ta')}
                               </td>
                               <td className="py-2.5 px-4 italic text-slate-500">
-                                {item.kitchenNotes || '—'}
+                                {localNotes || '—'}
                               </td>
                             </tr>
                           );

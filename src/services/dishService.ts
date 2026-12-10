@@ -14,6 +14,30 @@ const UNIT_OVERRIDES_KEY = 'annapoorna_dish_unit_overrides';
 const DISH_OVERRIDES_KEY = 'annapoorna_dish_overrides';
 const DISH_TAMIL_NAMES_KEY = 'annapoorna_dish_tamil_names';
 const DEACTIVATED_DISHES_KEY = 'annapoorna_deactivated_dishes';
+const SUPABASE_DISH_IDS_KEY = 'kanchi_supabase_dish_ids';
+
+const supabaseDishIdCache = new Set<string>(
+  (() => {
+    try {
+      const raw = JSON.parse(
+        typeof localStorage !== 'undefined' ? localStorage.getItem(SUPABASE_DISH_IDS_KEY) || '[]' : '[]'
+      );
+      return Array.isArray(raw) ? raw.map(String) : [];
+    } catch {
+      return [];
+    }
+  })()
+);
+
+function persistSupabaseDishIds() {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(SUPABASE_DISH_IDS_KEY, JSON.stringify(Array.from(supabaseDishIdCache)));
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
 
 export function generateUUID(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -47,16 +71,16 @@ export const DEFAULT_CATEGORIES_TO_SEED = [
   { id: 'c0000000-0000-0000-0000-000000000001', name: 'Starters', tamil_name: 'தொடக்க உணவுகள்', is_active: true },
   { id: 'c0000000-0000-0000-0000-000000000002', name: 'Bonda & Bajji', tamil_name: 'போண்டா & பஜ்ஜி', is_active: true },
   { id: 'c0000000-0000-0000-0000-000000000003', name: 'Beverages', tamil_name: 'பானங்கள்', is_active: true },
-  { id: 'c0000000-0000-0000-0000-000000000004', name: 'Variety Rice', tamil_name: 'கலவை சாதம்', is_active: true },
-  { id: 'c0000000-0000-0000-0000-000000000005', name: 'Meals & Sides', tamil_name: 'சாப்பாடு & கூட்டுகள்', is_active: true },
+  { id: 'c0000000-0000-0000-0000-000000000004', name: 'Variety Rice', tamil_name: 'சாத வகைகள்', is_active: true },
+  { id: 'c0000000-0000-0000-0000-000000000005', name: 'Meals & Sides', tamil_name: 'சாப்பாடு & துணை உணவுகள்', is_active: true },
   { id: 'c0000000-0000-0000-0000-000000000006', name: 'Vada Varieties', tamil_name: 'வடை வகைகள்', is_active: true },
-  { id: 'c0000000-0000-0000-0000-000000000007', name: 'Payasam Varieties', tamil_name: 'பாயாசம் வகைகள்', is_active: true },
+  { id: 'c0000000-0000-0000-0000-000000000007', name: 'Payasam Varieties', tamil_name: 'பாயசம் வகைகள்', is_active: true },
   { id: 'c0000000-0000-0000-0000-000000000008', name: 'Indian Breads', tamil_name: 'ரொட்டி வகைகள்', is_active: true },
   { id: 'c0000000-0000-0000-0000-000000000009', name: 'Gravy Varieties', tamil_name: 'குருமா & கிரேவி வகைகள்', is_active: true },
-  { id: 'c0000000-0000-0000-0000-000000000010', name: 'Halwa & Sweets', tamil_name: 'அல்வா & இனிப்புகள்', is_active: true },
-  { id: 'c0000000-0000-0000-0000-000000000011', name: 'Traditional Sweets', tamil_name: 'பாரம்பரிய இனிப்புகள்', is_active: true },
-  { id: 'c0000000-0000-0000-0000-000000000012', name: 'Tiffin Varieties', tamil_name: 'சிற்றுண்டி வகைகள்', is_active: true },
-  { id: 'c0000000-0000-0000-0000-000000000013', name: 'Accompaniments', tamil_name: 'தொட்டுக்கைகள்', is_active: true },
+  { id: 'c0000000-0000-0000-0000-000000000010', name: 'Halwa & Sweets', tamil_name: 'அல்வா வகைகள்', is_active: true },
+  { id: 'c0000000-0000-0000-0000-000000000011', name: 'Traditional Sweets', tamil_name: 'இனிப்பு வகைகள்', is_active: true },
+  { id: 'c0000000-0000-0000-0000-000000000012', name: 'Tiffin Varieties', tamil_name: 'சிற்றுண்டி (டிஃபின்)', is_active: true },
+  { id: 'c0000000-0000-0000-0000-000000000013', name: 'Accompaniments', tamil_name: 'தொட்டுக்கைகள் & சட்னி', is_active: true },
   { id: 'c0000000-0000-0000-0000-000000000014', name: 'Special Counters', tamil_name: 'சிறப்பு கவுண்டர்கள்', is_active: true },
 ];
 
@@ -76,6 +100,8 @@ export interface DishUnitOverride {
 export interface DishOverride {
   name?: string;
   nameTa?: string;
+  descriptionEn?: string;
+  descriptionTa?: string;
   categoryId?: string;
   image?: string;
   defaultUnit?: string;
@@ -86,6 +112,8 @@ export interface UnifiedDish {
   id: string;
   name: string;
   nameTa: string;
+  descriptionEn?: string;
+  descriptionTa?: string;
   categoryId: string;
   categoryName: string;
   image: string;
@@ -132,15 +160,22 @@ export const dishService = {
         const local = this.getAll();
         const localMap = new Map(local.map((d) => [d.id, d]));
         const overrides = this.getOverrides();
+        supabaseDishIdCache.clear();
 
         dishesData.forEach((row) => {
+          if (row.id) supabaseDishIdCache.add(String(row.id));
           const categorySlug = resolveCategorySlug(row.category_id);
           const isDeactivated = row.is_available === false;
 
           // If dish is an admin custom dish
+          const resolvedEnName = (row.name_en || row.name || '').trim();
+          const resolvedTaName = (row.tamil_name || row.name_ta || '').trim();
           const adminDish: AdminDish = {
             id: row.id,
-            name: row.name,
+            name: resolvedEnName,
+            nameTa: resolvedTaName || undefined,
+            descriptionEn: row.description_en || row.description || undefined,
+            descriptionTa: row.description_ta || undefined,
             categoryId: categorySlug,
             image: row.image_url || row.image || '',
             isAdminAdded: true,
@@ -148,22 +183,26 @@ export const dishService = {
           };
           localMap.set(row.id, adminDish);
 
-          if (row.tamil_name || row.name_ta) {
-            this.setCustomTamilName(row.id, row.tamil_name || row.name_ta);
+          if (resolvedTaName) {
+            this.setCustomTamilName(row.id, resolvedTaName);
           }
 
           overrides[row.id] = {
             ...(overrides[row.id] || {}),
-            name: row.name,
-            nameTa: row.tamil_name || row.name_ta || undefined,
+            name: resolvedEnName,
+            nameTa: resolvedTaName || undefined,
+            descriptionEn: row.description_en || row.description || undefined,
+            descriptionTa: row.description_ta || undefined,
             categoryId: categorySlug,
             image: row.image_url || row.image || undefined,
+            defaultUnit: row.default_unit || overrides[row.id]?.defaultUnit,
             isActive: !isDeactivated,
           };
         });
 
         localStorage.setItem(DISHES_KEY, JSON.stringify(Array.from(localMap.values())));
         localStorage.setItem(DISH_OVERRIDES_KEY, JSON.stringify(overrides));
+        persistSupabaseDishIds();
         if (typeof window !== 'undefined') {
           window.dispatchEvent(new CustomEvent('kanchi:dishes-updated'));
         }
@@ -257,6 +296,8 @@ export const dishService = {
           id: item.id,
           name: canonicalName,
           nameTa,
+          descriptionEn: ovr.descriptionEn,
+          descriptionTa: ovr.descriptionTa,
           categoryId: canonicalCatId,
           categoryName,
           image: ovr.image || item.image,
@@ -268,7 +309,7 @@ export const dishService = {
       });
     });
 
-    // 2. Custom admin-added dishes
+    // 2. Custom admin-added dishes (skip duplicates with built-in names unless explicitly kept)
     adminDishes.forEach((ad) => {
       const ovr = overrides[ad.id] || {};
       const isDeactivated = ovr.isActive !== undefined ? !ovr.isActive : deactivated.includes(ad.id);
@@ -283,6 +324,7 @@ export const dishService = {
       const nameTa =
         ovr.nameTa ||
         customTamil[ad.id] ||
+        ad.nameTa ||
         (ta.dishes as Record<string, string>)[ad.id] ||
         ta.dishTranslationsByEnglishName?.[canonicalName] ||
         canonicalName;
@@ -291,6 +333,8 @@ export const dishService = {
         id: ad.id,
         name: canonicalName,
         nameTa,
+        descriptionEn: ovr.descriptionEn ?? ad.descriptionEn,
+        descriptionTa: ovr.descriptionTa ?? ad.descriptionTa,
         categoryId: canonicalCatId,
         categoryName,
         image: ovr.image || ad.image,
@@ -314,14 +358,36 @@ export const dishService = {
     return this.getAllDishes().find((d) => d.id === id);
   },
 
-  async add(data: Omit<AdminDish, 'id' | 'isAdminAdded'> & { nameTa?: string }): Promise<AdminDish> {
+  async add(
+    data: Omit<AdminDish, 'id' | 'isAdminAdded'> & {
+      nameTa?: string;
+      descriptionEn?: string;
+      descriptionTa?: string;
+    }
+  ): Promise<AdminDish> {
+    const cleanEn = data.name.trim();
+    const cleanTa = (data.nameTa || '').trim();
+
+    // Prevent duplicate dish records caused by different language names
+    const existing = this.getAllDishes().find(
+      (d) =>
+        d.name.trim().toLowerCase() === cleanEn.toLowerCase() ||
+        (cleanTa && d.nameTa.trim().toLowerCase() === cleanTa.toLowerCase())
+    );
+    if (existing) {
+      throw new Error(`Dish "${cleanEn}" already exists in the menu.`);
+    }
+
     const dishes = this.getAll();
     const dishUuid = generateUUID();
     const categoryUuid = resolveCategoryUUID(data.categoryId);
 
     const dish: AdminDish = {
       id: dishUuid,
-      name: data.name,
+      name: cleanEn,
+      nameTa: cleanTa || undefined,
+      descriptionEn: data.descriptionEn?.trim() || undefined,
+      descriptionTa: data.descriptionTa?.trim() || undefined,
       categoryId: data.categoryId,
       image: data.image,
       isAdminAdded: true,
@@ -330,9 +396,18 @@ export const dishService = {
     dishes.push(dish);
     localStorage.setItem(DISHES_KEY, JSON.stringify(dishes));
 
-    if (data.nameTa) {
-      this.setCustomTamilName(dishUuid, data.nameTa);
+    if (cleanTa) {
+      this.setCustomTamilName(dishUuid, cleanTa);
     }
+    this.setOverride(dishUuid, {
+      name: cleanEn,
+      nameTa: cleanTa || undefined,
+      descriptionEn: dish.descriptionEn,
+      descriptionTa: dish.descriptionTa,
+      categoryId: data.categoryId,
+      image: data.image,
+      defaultUnit: data.defaultUnit,
+    });
     if (data.defaultUnit) {
       this.setUnitOverride(dishUuid, data.defaultUnit);
     }
@@ -353,10 +428,12 @@ export const dishService = {
         }
       }
 
+      // Insert using strictly verified public.dishes columns (`id, category_id, name, tamil_name, description, price, image_url, is_available`)
       const { error } = await supabase.from('dishes').insert({
         id: dishUuid,
-        name: data.name,
-        tamil_name: data.nameTa || data.name,
+        name: cleanEn,
+        tamil_name: cleanTa || cleanEn,
+        description: dish.descriptionEn || null,
         category_id: categoryUuid,
         image_url: data.image || null,
         price: 0,
@@ -367,6 +444,8 @@ export const dishService = {
         console.error('Failed to insert dish in Supabase:', error);
         throw new Error(error.message);
       }
+      supabaseDishIdCache.add(dishUuid);
+      persistSupabaseDishIds();
     }
 
     return dish;
@@ -377,6 +456,8 @@ export const dishService = {
     changes: {
       name?: string;
       nameTa?: string;
+      descriptionEn?: string;
+      descriptionTa?: string;
       categoryId?: string;
       image?: string;
       defaultUnit?: string;
@@ -391,6 +472,9 @@ export const dishService = {
       dishes[idx] = {
         ...dishes[idx],
         name: changes.name ?? dishes[idx].name,
+        nameTa: changes.nameTa ?? dishes[idx].nameTa,
+        descriptionEn: changes.descriptionEn ?? dishes[idx].descriptionEn,
+        descriptionTa: changes.descriptionTa ?? dishes[idx].descriptionTa,
         categoryId: changes.categoryId ?? dishes[idx].categoryId,
         image: changes.image ?? dishes[idx].image,
         defaultUnit: changes.defaultUnit ?? dishes[idx].defaultUnit,
@@ -398,7 +482,7 @@ export const dishService = {
       localStorage.setItem(DISHES_KEY, JSON.stringify(dishes));
     }
 
-    if (changes.nameTa) {
+    if (changes.nameTa !== undefined) {
       this.setCustomTamilName(id, changes.nameTa);
     }
     if (changes.defaultUnit) {
@@ -415,18 +499,18 @@ export const dishService = {
 
     // Update in Supabase
     if (isSupabaseConfigured) {
-      // If this is a valid UUID, update or upsert in dishes
       const isValidUuid = id.length >= 32 && id.includes('-');
       if (isValidUuid) {
-        const updatePayload: Record<string, any> = {
-          name: changes.name,
-          tamil_name: changes.nameTa,
-          image_url: changes.image,
-          is_available: changes.isActive,
-        };
+        const basePayload: Record<string, unknown> = {};
+        if (changes.name !== undefined) basePayload.name = changes.name;
+        if (changes.nameTa !== undefined) basePayload.tamil_name = changes.nameTa;
+        if (changes.descriptionEn !== undefined) basePayload.description = changes.descriptionEn || null;
+        if (changes.image !== undefined) basePayload.image_url = changes.image || null;
+        if (changes.isActive !== undefined) basePayload.is_available = changes.isActive;
+
         if (changes.categoryId) {
           const catUuid = resolveCategoryUUID(changes.categoryId);
-          updatePayload.category_id = catUuid;
+          basePayload.category_id = catUuid;
           const { data: catExists } = await supabase
             .from('categories')
             .select('id')
@@ -440,12 +524,10 @@ export const dishService = {
           }
         }
 
-        const { error } = await supabase
-          .from('dishes')
-          .update(updatePayload)
-          .eq('id', id);
-
-        if (error) console.warn('Supabase dish update warning:', error.message);
+        if (Object.keys(basePayload).length > 0) {
+          const { error } = await supabase.from('dishes').update(basePayload).eq('id', id);
+          if (error) console.warn('Supabase dish update warning:', error.message);
+        }
       }
     }
   },
@@ -493,6 +575,11 @@ export const dishService = {
 
   async delete(id: string): Promise<void> {
     await this.deleteDish(id);
+  },
+
+  hasSupabaseDishId(dishId?: string | null): boolean {
+    if (!dishId) return false;
+    return supabaseDishIdCache.has(String(dishId));
   },
 
   getUnitOverrides(): Record<string, DishUnitOverride> {

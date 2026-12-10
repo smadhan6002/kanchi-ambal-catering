@@ -140,21 +140,28 @@ function toFriendlyMutationError(err: unknown, context: string, fallbackMessage:
   return new Error(fallbackMessage);
 }
 
-function extractMissingColumnName(err: { message?: string; details?: string } | null | undefined): string | null {
-  const text = `${err?.message || ''} ${err?.details || ''}`;
-  // PostgREST format: Could not find the 'admin_notes' column of 'orders' in the schema cache
-  const pgrstMatch = text.match(/Could not find the ['"]([a-zA-Z0-9_]+)['"] column/i);
-  if (pgrstMatch) return pgrstMatch[1];
-  // Postgres format: column "admin_notes" of relation "orders" does not exist
-  const pgMatch = text.match(/column\s+(?:[a-zA-Z0-9_]+\.)?["']?([a-zA-Z0-9_]+)["']?\s+(?:of relation\s+["'][a-zA-Z0-9_]+["']\s+)?does not exist/i);
-  if (pgMatch) return pgMatch[1];
-  return null;
-}
+const VERIFIED_ORDER_UPDATE_COLUMNS = new Set([
+  'customer_id',
+  'customer_name',
+  'phone',
+  'delivery_date',
+  'guest_count',
+  'food_quantity',
+  'quantity_unit',
+  'total_amount',
+  'advance_amount',
+  'balance_amount',
+  'payment_status',
+  'order_status',
+  'notes',
+]);
+
+const unavailableRpcs = new Set<string>();
 
 /**
  * Synchronizes order payment summary and editable order fields in `public.orders`.
- * Dynamically strips missing optional schema columns if older DB migrations haven't run yet,
- * verifies via `.select('*').maybeSingle()` that an actual row was updated, and returns the saved DB row.
+ * Strictly filters payload to verified live `public.orders` schema columns (zero 400 retry loops)
+ * and verifies via `.select('*').maybeSingle()` that an actual row was updated.
  */
 export async function syncOrderSummaryColumns(
   orderUuid: string,
@@ -163,80 +170,39 @@ export async function syncOrderSummaryColumns(
 ): Promise<Record<string, any> | null> {
   if (!isSupabaseConfigured) return null;
 
-  const workingPayload: Record<string, any> = {
+  const safePayload: Record<string, any> = {
     total_amount: summary.totalAmount,
     advance_amount: summary.totalPaid,
-    paid_amount: summary.totalPaid,
-    balance_paid: 0,
     balance_amount: summary.balanceDue,
     payment_status: summary.paymentStatus,
-    payments: summary.payments,
-    ...extraFields,
   };
 
-  const optionalOrderCols = new Set([
-    'paid_amount',
-    'balance_paid',
-    'payments',
-    'status',
-    'admin_notes',
-    'updated_at',
-  ]);
-
-  let updatedRow: Record<string, any> | null = null;
-  let lastError: any = null;
-
-  for (let attempt = 0; attempt < 6; attempt++) {
-    const { data, error } = await supabase
-      .from('orders')
-      .update(workingPayload)
-      .eq('id', orderUuid)
-      .select('*')
-      .maybeSingle();
-
-    if (!error) {
-      updatedRow = data as Record<string, any> | null;
-      lastError = null;
-      break;
+  Object.entries(extraFields).forEach(([key, value]) => {
+    if (VERIFIED_ORDER_UPDATE_COLUMNS.has(key) && value !== undefined) {
+      safePayload[key] = value;
     }
+  });
 
-    lastError = error;
-    if (!isPaymentSchemaError(error)) {
-      break;
-    }
+  const { data, error } = await supabase
+    .from('orders')
+    .update(safePayload)
+    .eq('id', orderUuid)
+    .select('*')
+    .maybeSingle();
 
-    const missingCol = extractMissingColumnName(error);
-    console.warn('[paymentService] Optional orders column unavailable, adapting payload:', missingCol || error.message);
-
-    if (missingCol && Object.prototype.hasOwnProperty.call(workingPayload, missingCol)) {
-      delete workingPayload[missingCol];
-      continue;
-    }
-
-    // Fallback bulk strip of optional columns if missing column name couldn't be parsed
-    let removedAny = false;
-    for (const optCol of optionalOrderCols) {
-      if (Object.prototype.hasOwnProperty.call(workingPayload, optCol)) {
-        delete workingPayload[optCol];
-        removedAny = true;
-      }
-    }
-    if (!removedAny) break;
+  if (error) {
+    console.error('[paymentService] syncOrderSummaryColumns failed:', error);
+    throw new Error(`Order details could not be saved in Supabase: ${error.message}`);
   }
 
-  if (lastError) {
-    console.error('[paymentService] syncOrderSummaryColumns failed:', lastError);
-    throw new Error(`Order details could not be saved in Supabase: ${lastError.message}`);
-  }
-
-  if (!updatedRow) {
+  if (!data) {
     console.error('[paymentService] Orders update returned 0 rows for id:', orderUuid);
     throw new Error(
       'Order update did not modify any database row. Please refresh, verify admin permissions, and retry.'
     );
   }
 
-  return updatedRow;
+  return data as Record<string, any>;
 }
 
 export const paymentService = {
@@ -390,26 +356,33 @@ export const paymentService = {
           }
         }
 
-        // 2. Try atomic PostgreSQL RPC using exact `p_transaction_reference` parameter
-        try {
-          const { data: rpcRes, error: rpcErr } = await supabase.rpc('record_order_payment', {
-            p_order_id: input.orderUuid,
-            p_amount: cleanAmount,
-            p_payment_method: cleanMethod,
-            p_payment_date: isoDate,
-            p_notes: cleanNote,
-            p_transaction_reference: cleanRef,
-          });
+        // 2. Try atomic PostgreSQL RPC when deployed in database
+        if (!unavailableRpcs.has('record_order_payment')) {
+          try {
+            const { data: rpcRes, error: rpcErr } = await supabase.rpc('record_order_payment', {
+              p_order_id: input.orderUuid,
+              p_amount: cleanAmount,
+              p_payment_method: cleanMethod,
+              p_payment_date: isoDate,
+              p_notes: cleanNote,
+              p_transaction_reference: cleanRef,
+            });
 
-          if (!rpcErr && rpcRes && rpcRes.payment_id) {
-            createdId = String(rpcRes.payment_id);
-            rpcDone = true;
-          } else if (rpcErr && !isPaymentSchemaError(rpcErr)) {
-            throw new Error(rpcErr.message);
-          }
-        } catch (rpcEx: any) {
-          if (rpcEx instanceof Error && !isPaymentSchemaError({ message: rpcEx.message })) {
-            throw rpcEx;
+            if (!rpcErr && rpcRes && rpcRes.payment_id) {
+              createdId = String(rpcRes.payment_id);
+              rpcDone = true;
+            } else if (rpcErr) {
+              if (rpcErr.code === 'PGRST202' || isPaymentSchemaError(rpcErr)) {
+                unavailableRpcs.add('record_order_payment');
+              } else {
+                throw new Error(rpcErr.message);
+              }
+            }
+          } catch (rpcEx: any) {
+            if (rpcEx instanceof Error && !isPaymentSchemaError({ message: rpcEx.message })) {
+              throw rpcEx;
+            }
+            unavailableRpcs.add('record_order_payment');
           }
         }
 
@@ -525,23 +498,28 @@ export const paymentService = {
         const isoDate = `${nextDate}T00:00:00.000Z`;
         let rpcDone = false;
 
-        try {
-          const { error: rpcErr } = await supabase.rpc('update_order_payment', {
-            p_payment_id: input.paymentId,
-            p_amount: nextAmount,
-            p_payment_method: nextMethod,
-            p_payment_date: isoDate,
-            p_notes: cleanNote,
-            p_transaction_reference: cleanRef,
-          });
-          if (!rpcErr) {
-            rpcDone = true;
-          } else if (!isPaymentSchemaError(rpcErr)) {
-            throw new Error(rpcErr.message);
-          }
-        } catch (rpcEx: any) {
-          if (rpcEx instanceof Error && !isPaymentSchemaError({ message: rpcEx.message })) {
-            throw rpcEx;
+        if (!unavailableRpcs.has('update_order_payment')) {
+          try {
+            const { error: rpcErr } = await supabase.rpc('update_order_payment', {
+              p_payment_id: input.paymentId,
+              p_amount: nextAmount,
+              p_payment_method: nextMethod,
+              p_payment_date: isoDate,
+              p_notes: cleanNote,
+              p_transaction_reference: cleanRef,
+            });
+            if (!rpcErr) {
+              rpcDone = true;
+            } else if (rpcErr.code === 'PGRST202' || isPaymentSchemaError(rpcErr)) {
+              unavailableRpcs.add('update_order_payment');
+            } else {
+              throw new Error(rpcErr.message);
+            }
+          } catch (rpcEx: any) {
+            if (rpcEx instanceof Error && !isPaymentSchemaError({ message: rpcEx.message })) {
+              throw rpcEx;
+            }
+            unavailableRpcs.add('update_order_payment');
           }
         }
 
@@ -608,18 +586,23 @@ export const paymentService = {
       try {
         let rpcDone = false;
 
-        try {
-          const { error: rpcErr } = await supabase.rpc('delete_order_payment', {
-            p_payment_id: input.paymentId,
-          });
-          if (!rpcErr) {
-            rpcDone = true;
-          } else if (!isPaymentSchemaError(rpcErr)) {
-            throw new Error(rpcErr.message);
-          }
-        } catch (rpcEx: any) {
-          if (rpcEx instanceof Error && !isPaymentSchemaError({ message: rpcEx.message })) {
-            throw rpcEx;
+        if (!unavailableRpcs.has('delete_order_payment')) {
+          try {
+            const { error: rpcErr } = await supabase.rpc('delete_order_payment', {
+              p_payment_id: input.paymentId,
+            });
+            if (!rpcErr) {
+              rpcDone = true;
+            } else if (rpcErr.code === 'PGRST202' || isPaymentSchemaError(rpcErr)) {
+              unavailableRpcs.add('delete_order_payment');
+            } else {
+              throw new Error(rpcErr.message);
+            }
+          } catch (rpcEx: any) {
+            if (rpcEx instanceof Error && !isPaymentSchemaError({ message: rpcEx.message })) {
+              throw rpcEx;
+            }
+            unavailableRpcs.add('delete_order_payment');
           }
         }
 

@@ -1,9 +1,11 @@
 import type { Campaign, CampaignType, CampaignStatus } from '../types/admin';
 import { siteConfig, getBusinessName } from '../config/site';
-import { supabase, isSupabaseConfigured, hasAuthenticatedSession } from '../lib/supabase';
+import { isSupabaseConfigured, hasAuthenticatedSession } from '../lib/supabase';
+import { fetchVerifiedSiteSetting, upsertVerifiedSiteSetting } from './settingsService';
 
 const CAMPAIGNS_KEY = 'annapoorna_campaigns';
 const CAMPAIGN_COUNTER_KEY = 'annapoorna_campaign_counter';
+const SITE_SETTING_CAMPAIGNS_KEY = 'kanchi_campaigns';
 
 export interface MessageTemplate {
   id: string;
@@ -112,30 +114,16 @@ export function replacePlaceholders(
 
 export const campaignService = {
   /**
-   * Synchronize campaigns from Supabase
+   * Synchronize campaigns from verified `site_settings`
+   * (zero 404 queries on unmigrated `campaigns` table).
    */
   async syncFromSupabase(): Promise<void> {
     if (!(await hasAuthenticatedSession())) return;
 
     try {
-      const { data, error } = await supabase.from('campaigns').select('*');
-      if (!error && Array.isArray(data) && data.length > 0) {
-        const mapped: Campaign[] = data.map((c) => ({
-          id: c.id,
-          title: c.title,
-          type: c.type,
-          language: c.language,
-          messageTemplate: c.message_template,
-          recipientFilter: c.recipient_filter,
-          recipientIds: c.recipient_ids || [],
-          recipientCount: c.recipient_count || 0,
-          status: c.status,
-          channel: c.channel,
-          notes: c.notes || undefined,
-          sentAt: c.sent_at || undefined,
-          createdAt: c.created_at,
-        }));
-        localStorage.setItem(CAMPAIGNS_KEY, JSON.stringify(mapped));
+      const remoteList = await fetchVerifiedSiteSetting<Campaign[]>(SITE_SETTING_CAMPAIGNS_KEY);
+      if (Array.isArray(remoteList)) {
+        localStorage.setItem(CAMPAIGNS_KEY, JSON.stringify(remoteList));
       }
     } catch (err) {
       console.warn('Campaign sync error:', err);
@@ -165,21 +153,7 @@ export const campaignService = {
     localStorage.setItem(CAMPAIGNS_KEY, JSON.stringify(list));
 
     if (isSupabaseConfigured) {
-      supabase.from('campaigns').insert({
-        id: campaign.id,
-        title: campaign.title,
-        type: campaign.type,
-        language: campaign.language,
-        message_template: campaign.messageTemplate,
-        recipient_filter: campaign.recipientFilter,
-        recipient_ids: campaign.recipientIds,
-        recipient_count: campaign.recipientCount,
-        status: campaign.status,
-        channel: campaign.channel,
-        notes: campaign.notes || null,
-        sent_at: campaign.sentAt || null,
-        created_at: campaign.createdAt,
-      }).then(() => {}, () => {});
+      upsertVerifiedSiteSetting(SITE_SETTING_CAMPAIGNS_KEY, list).catch(() => {});
     }
 
     return campaign;
@@ -197,10 +171,7 @@ export const campaignService = {
     localStorage.setItem(CAMPAIGNS_KEY, JSON.stringify(list));
 
     if (isSupabaseConfigured) {
-      supabase.from('campaigns').update({
-        status,
-        sent_at: list[idx].sentAt || null,
-      }).eq('id', id).then(() => {}, () => {});
+      upsertVerifiedSiteSetting(SITE_SETTING_CAMPAIGNS_KEY, list).catch(() => {});
     }
 
     return list[idx];
@@ -211,7 +182,7 @@ export const campaignService = {
     localStorage.setItem(CAMPAIGNS_KEY, JSON.stringify(list));
 
     if (isSupabaseConfigured) {
-      supabase.from('campaigns').delete().eq('id', id).then(() => {}, () => {});
+      upsertVerifiedSiteSetting(SITE_SETTING_CAMPAIGNS_KEY, list).catch(() => {});
     }
   },
 

@@ -11,6 +11,7 @@ import type {
   RentalStatus,
 } from '../types/rental';
 import { supabase, isSupabaseConfigured, hasAuthenticatedSession } from '../lib/supabase';
+import { upsertVerifiedSiteSetting } from './settingsService';
 
 const RENTAL_ITEMS_KEY = 'annapoorna_rental_items';
 const RENTAL_CATEGORIES_KEY = 'annapoorna_rental_categories';
@@ -567,14 +568,7 @@ function saveLocalMetaMap(metaMap: Record<string, RentalItemMeta>): void {
 
 async function persistRemoteSetting(key: string, value: unknown): Promise<void> {
   if (!isSupabaseConfigured) return;
-  const { error } = await supabase.from('site_settings').upsert(
-    {
-      setting_key: key,
-      setting_value: value as Record<string, unknown>,
-      updated_at: new Date().toISOString(),
-    },
-    { onConflict: 'setting_key' }
-  );
+  const { error } = await upsertVerifiedSiteSetting(key, value);
   if (error) {
     console.warn(`Supabase site_settings (${key}) warning:`, error.message);
   }

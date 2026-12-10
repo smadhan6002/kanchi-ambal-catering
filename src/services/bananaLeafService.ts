@@ -3,11 +3,13 @@
  * Fully integrated with Supabase (meal_customization_configs table) with instant local fallback.
  */
 
-import { supabase, isSupabaseConfigured } from '../lib/supabase';
+import { isSupabaseConfigured } from '../lib/supabase';
+import { fetchVerifiedSiteSetting, upsertVerifiedSiteSetting } from './settingsService';
 import { dishService } from './dishService';
 import type { MealCustomizationConfig, MealGroup } from '../types/bananaLeaf';
 
 const LOCAL_STORAGE_KEY = 'kanchi_banana_leaf_meals_config';
+const SITE_SETTING_BANANA_LEAF_KEY = 'kanchi_banana_leaf_config';
 
 /**
  * Built-in default configuration matching authentic South Indian Banana Leaf Feast traditions.
@@ -31,12 +33,12 @@ export const DEFAULT_BANANA_LEAF_CONFIG: MealCustomizationConfig = {
       minSelections: 1,
       isRequired: true,
       dishes: [
-        { dishId: 'ms2', dishName: 'Rice', dishNameTa: 'சாதம்', isDefault: true, isRequired: true },
+        { dishId: 'ms2', dishName: 'Rice', dishNameTa: 'வெள்ளை சாதம்', isDefault: true, isRequired: true },
         { dishId: 'vr1', dishName: 'Sambar Rice', dishNameTa: 'சாம்பார் சாதம்', isDefault: false },
         { dishId: 'vr3', dishName: 'Tamarind Rice', dishNameTa: 'புளி சாதம்', isDefault: false },
         { dishId: 'vr4', dishName: 'Lemon Rice', dishNameTa: 'எலுமிச்சை சாதம்', isDefault: false },
         { dishId: 'vr6', dishName: 'Curd Rice', dishNameTa: 'தயிர் சாதம்', isDefault: false },
-        { dishId: 'vr9', dishName: 'Veg Pulao', dishNameTa: 'வெஜ் புலாவ்', isDefault: false },
+        { dishId: 'vr9', dishName: 'Veg Pulao', dishNameTa: 'காய்கறி புலாவ்', isDefault: false },
       ],
     },
     {
@@ -50,7 +52,7 @@ export const DEFAULT_BANANA_LEAF_CONFIG: MealCustomizationConfig = {
       dishes: [
         { dishId: 'ms3', dishName: 'Sambar', dishNameTa: 'சாம்பார்', isDefault: true, isRequired: true },
         { dishId: 'ms5', dishName: 'Tomato Rasam', dishNameTa: 'தக்காளி ரசம்', isDefault: true },
-        { dishId: 'ms4', dishName: 'Vatha Kuzhambu', dishNameTa: 'வத்தக் குழம்பு', isDefault: false },
+        { dishId: 'ms4', dishName: 'Vatha Kuzhambu', dishNameTa: 'வத்தக்குழம்பு', isDefault: false },
         { dishId: 'ms6', dishName: 'Pepper Rasam', dishNameTa: 'மிளகு ரசம்', isDefault: false },
         { dishId: 'ms7', dishName: 'Pineapple Rasam', dishNameTa: 'அன்னாசி ரசம்', isDefault: false },
       ],
@@ -58,7 +60,7 @@ export const DEFAULT_BANANA_LEAF_CONFIG: MealCustomizationConfig = {
     {
       id: 'group-sides',
       name: 'Vegetable Side Dishes',
-      nameTa: 'பொரியல் & கூட்டு வகைகள்',
+      nameTa: 'காய்கறி துணை உணவுகள்',
       description: 'Traditional fresh vegetable sides',
       descriptionTa: 'சுவையான பொரியல் மற்றும் கூட்டு வகைகள்',
       minSelections: 1,
@@ -182,29 +184,21 @@ class BananaLeafService {
     }
 
     try {
-      const { data, error } = await supabase
-        .from('meal_customization_configs')
-        .select('*')
-        .eq('id', 'banana-leaf-meals')
-        .single();
+      const remote = await fetchVerifiedSiteSetting<Partial<MealCustomizationConfig>>(
+        SITE_SETTING_BANANA_LEAF_KEY
+      );
 
-      if (error) {
-        // Table might not exist yet before SQL migration is executed; fallback gracefully
-        console.info('[bananaLeafService] Using local config (Supabase table not queried):', error.message);
-        return this.getConfig();
-      }
-
-      if (data) {
+      if (remote && typeof remote === 'object' && Array.isArray(remote.groups)) {
         const config: MealCustomizationConfig = {
-          id: data.id,
-          dishId: data.dish_id || 'ms1',
-          isEnabled: data.is_enabled ?? true,
-          titleEn: data.title_en || DEFAULT_BANANA_LEAF_CONFIG.titleEn,
-          titleTa: data.title_ta || DEFAULT_BANANA_LEAF_CONFIG.titleTa,
-          subtitleEn: data.subtitle_en || DEFAULT_BANANA_LEAF_CONFIG.subtitleEn,
-          subtitleTa: data.subtitle_ta || DEFAULT_BANANA_LEAF_CONFIG.subtitleTa,
-          groups: enrichDishOptions(data.groups || DEFAULT_BANANA_LEAF_CONFIG.groups),
-          updatedAt: data.updated_at || new Date().toISOString(),
+          id: remote.id || 'banana-leaf-meals',
+          dishId: remote.dishId || 'ms1',
+          isEnabled: remote.isEnabled ?? true,
+          titleEn: remote.titleEn || DEFAULT_BANANA_LEAF_CONFIG.titleEn,
+          titleTa: remote.titleTa || DEFAULT_BANANA_LEAF_CONFIG.titleTa,
+          subtitleEn: remote.subtitleEn || DEFAULT_BANANA_LEAF_CONFIG.subtitleEn,
+          subtitleTa: remote.subtitleTa || DEFAULT_BANANA_LEAF_CONFIG.subtitleTa,
+          groups: enrichDishOptions(remote.groups || DEFAULT_BANANA_LEAF_CONFIG.groups),
+          updatedAt: remote.updatedAt || new Date().toISOString(),
         };
 
         this.cachedConfig = config;
@@ -232,22 +226,9 @@ class BananaLeafService {
 
     if (isSupabaseConfigured) {
       try {
-        const { error } = await supabase.from('meal_customization_configs').upsert({
-          id: updated.id,
-          dish_id: updated.dishId,
-          is_enabled: updated.isEnabled,
-          title_en: updated.titleEn,
-          title_ta: updated.titleTa,
-          subtitle_en: updated.subtitleEn,
-          subtitle_ta: updated.subtitleTa,
-          groups: updated.groups,
-          updated_at: updated.updatedAt,
-        });
-
+        const { error } = await upsertVerifiedSiteSetting(SITE_SETTING_BANANA_LEAF_KEY, updated);
         if (error) {
-          console.warn('[bananaLeafService] Could not upsert to Supabase meal_customization_configs:', error.message);
-        } else {
-          console.log('[bananaLeafService] Successfully persisted config to Supabase.');
+          console.warn('[bananaLeafService] Could not persist config to site_settings:', error.message);
         }
       } catch (err) {
         console.warn('[bananaLeafService] Exception persisting config to Supabase:', err);
@@ -275,7 +256,14 @@ class BananaLeafService {
   isBananaLeafMeals(dishIdOrName: string): boolean {
     if (!dishIdOrName) return false;
     const clean = dishIdOrName.trim().toLowerCase();
-    return clean === 'ms1' || clean === 'banana leaf meals' || clean === 'பனானா லீஃப் மீல்ஸ்';
+    return (
+      clean === 'ms1' ||
+      clean === 'banana leaf meals' ||
+      clean === 'customized banana leaf meals' ||
+      clean === 'வாழை இலை சாப்பாடு' ||
+      clean === 'விருப்பத்திற்கேற்ற வாழை இலை சாப்பாடு' ||
+      clean === 'பனானா லீஃப் மீல்ஸ்'
+    );
   }
 
   /**

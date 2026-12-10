@@ -17,6 +17,11 @@ export const COMPUTER_GENERATED_NOTICE = {
   ta: 'இது காஞ்சி அம்பாள் கேட்டரிங் இணையதளம் மூலம் கணினியில் உருவாக்கப்பட்ட ஆவணமாகும். கையொப்பம் தேவையில்லை.',
 } as const;
 
+export const INVOICE_SYSTEM_NOTICE = {
+  en: 'This is a system-generated invoice from Kanchi Ambal Catering. No handwritten signature is required.',
+  ta: 'இது காஞ்சி அம்பாள் கேட்டரிங் இணையதளம் மூலம் கணினியில் உருவாக்கப்பட்ட விலைப்பட்டியல். கையொப்பம் தேவையில்லை.',
+} as const;
+
 export function getComputerGeneratedNotice(lang: 'en' | 'ta' | string = 'en'): string {
   return lang === 'ta' ? COMPUTER_GENERATED_NOTICE.ta : COMPUTER_GENERATED_NOTICE.en;
 }
@@ -541,6 +546,7 @@ export interface DocumentFooterOptions {
   totalPages: number;
   docNumber?: string;
   bizName?: string;
+  customNotice?: string;
 }
 
 /**
@@ -557,13 +563,14 @@ export function renderDocumentFooter(options: DocumentFooterOptions): void {
     currentPage,
     totalPages,
     docNumber,
+    customNotice,
   } = options;
 
   const isTa = language === 'ta';
   const bizName = options.bizName || getBusinessName(isTa ? 'ta' : 'en');
   const leftX = PAGE_GEOMETRY.MARGIN_X;
   const contentWidth = pageWidth - leftX * 2;
-  const footerY = pageHeight - 68;
+  const footerY = pageHeight - 82;
 
   ctx.save();
 
@@ -575,29 +582,38 @@ export function renderDocumentFooter(options: DocumentFooterOptions): void {
   ctx.lineTo(leftX + contentWidth, footerY);
   ctx.stroke();
 
-  // Row 1: Official Computer-Generated Document Notice
-  const notice = getComputerGeneratedNotice(isTa ? 'ta' : 'en');
-  ctx.font = 'italic 11px "Noto Sans Tamil", "Inter", sans-serif';
-  ctx.fillStyle = BRAND_COLORS.textBody;
-  ctx.textAlign = 'center';
-  ctx.fillText(notice, pageWidth / 2, footerY + 18);
+  // Row 1: Official System-Generated Document Notice
+  const notice = customNotice || getComputerGeneratedNotice(isTa ? 'ta' : 'en');
+  drawFittedText(
+    ctx,
+    notice,
+    pageWidth / 2,
+    footerY + 18,
+    contentWidth - 20,
+    11,
+    8.5,
+    '"Noto Sans Tamil", "Inter", sans-serif',
+    'italic',
+    BRAND_COLORS.textBody,
+    'center'
+  );
 
   // Row 2: Metadata (Left) & Page Counter (Right)
-  ctx.font = '11.5px "Noto Sans Tamil", "Inter", sans-serif';
+  ctx.font = '11px "Noto Sans Tamil", "Inter", sans-serif';
   ctx.fillStyle = BRAND_COLORS.textMuted;
   ctx.textAlign = 'left';
   const metaStr = `${bizName}  •  Ph: +91 ${siteConfig.whatsappNumber}  •  Kanchipuram, Tamil Nadu${
     docNumber ? `  •  ${docNumber}` : ''
   }`;
-  ctx.fillText(metaStr, leftX, footerY + 40);
+  ctx.fillText(metaStr, leftX, footerY + 37);
 
   // Page Counter
   const pageLabel = isTa ? 'பக்கம்' : 'Page';
   const ofLabel = isTa ? '/' : 'of';
-  ctx.font = 'bold 12px "Inter", "Noto Sans Tamil", sans-serif';
+  ctx.font = 'bold 11.5px "Inter", "Noto Sans Tamil", sans-serif';
   ctx.fillStyle = BRAND_COLORS.primary;
   ctx.textAlign = 'right';
-  ctx.fillText(`${pageLabel} ${currentPage} ${ofLabel} ${totalPages}`, pageWidth - leftX, footerY + 40);
+  ctx.fillText(`${pageLabel} ${currentPage} ${ofLabel} ${totalPages}`, pageWidth - leftX, footerY + 37);
 
   ctx.restore();
 }

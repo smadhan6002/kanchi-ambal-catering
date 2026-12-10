@@ -3,6 +3,10 @@ import { en, type Translations } from '../locales/en';
 import { ta } from '../locales/ta';
 import { dishService } from '../services/dishService';
 import { getBusinessName } from '../config/site';
+import {
+  getLocalizedDishName,
+  getLocalizedCategoryName,
+} from '../utils/foodLocalization';
 
 export type Language = 'en' | 'ta';
 
@@ -43,21 +47,13 @@ export function LanguageProvider({ children }: { children: ReactNode }) {
   const businessName = getBusinessName(lang);
 
   const dishName = useCallback((id: string, canonicalName: string): string => {
-    if (lang === 'ta' && id) {
-      const customTa = dishService.getCustomTamilName(id);
-      if (customTa) return customTa;
-    }
-    const trimmed = canonicalName?.trim();
-    if (trimmed && t.dishTranslationsByEnglishName?.[trimmed]) {
-      return t.dishTranslationsByEnglishName[trimmed];
-    }
-    if (id && t.dishes[id]) return t.dishes[id];
-    return canonicalName || (id && t.dishes[id]) || '';
-  }, [t, lang]);
+    const customTa = lang === 'ta' && id ? dishService.getCustomTamilName(id) : undefined;
+    return getLocalizedDishName(id, canonicalName, lang, customTa);
+  }, [lang]);
 
   const categoryName = useCallback((id: string, canonicalName: string): string => {
-    return t.categories[id] ?? canonicalName;
-  }, [t]);
+    return getLocalizedCategoryName(id, lang, canonicalName);
+  }, [lang]);
 
   return (
     <LanguageContext.Provider value={{ lang, t, businessName, setLang, dishName, categoryName }}>

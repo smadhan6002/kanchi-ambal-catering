@@ -1,7 +1,9 @@
-import React, { useState, useRef, useEffect, lazy, Suspense } from 'react';
+import React, { useState, useRef, useEffect, useMemo, lazy, Suspense } from 'react';
 import { BrowserRouter, Routes, Route, useNavigate } from 'react-router-dom';
-import { User, ChevronDown, Check } from 'lucide-react';
+import { User, ChevronDown, Check, Search, X } from 'lucide-react';
 import { categories } from './data/menu';
+import { dishService } from './services/dishService';
+import { matchesDishSearchQuery } from './utils/foodLocalization';
 import { CartProvider, useCart } from './context/CartContext';
 import { LanguageProvider, useLanguage, type Language } from './context/LanguageContext';
 import { Hero } from './components/Hero';
@@ -117,10 +119,33 @@ function AdminLoginButton() {
 }
 
 function MainApp() {
-  const { lang, businessName } = useLanguage();
+  const { lang, t, businessName, categoryName } = useLanguage();
   const { isCartDrawerOpen, isRiceSuggestionOpen } = useCart();
   const isTa = lang === 'ta';
   const [activeCategory, setActiveCategory] = React.useState(categories[0].id);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [selectedCategoryFilter, setSelectedCategoryFilter] = useState<string>('all');
+  const [dishCatalogVersion, setDishCatalogVersion] = useState(0);
+
+  React.useEffect(() => {
+    const onUpdate = () => setDishCatalogVersion((v) => v + 1);
+    window.addEventListener('kanchi:dishes-updated', onUpdate);
+    return () => window.removeEventListener('kanchi:dishes-updated', onUpdate);
+  }, []);
+
+  const totalMatchingCount = useMemo(() => {
+    void dishCatalogVersion;
+    const all = dishService.getActiveDishes(
+      selectedCategoryFilter === 'all' ? undefined : selectedCategoryFilter
+    );
+    if (!searchQuery.trim()) return all.length;
+    return all.filter((d) => matchesDishSearchQuery(d, searchQuery)).length;
+  }, [searchQuery, selectedCategoryFilter, dishCatalogVersion]);
+
+  const visibleCategories = useMemo(() => {
+    if (selectedCategoryFilter === 'all') return categories;
+    return categories.filter((c) => c.id === selectedCategoryFilter);
+  }, [selectedCategoryFilter]);
 
   React.useEffect(() => {
     updatePageSEO('/', isTa);
@@ -236,9 +261,81 @@ function MainApp() {
 
           <FoodImageDisclaimer />
 
-          {categories.map((category) => (
-            <MenuSection key={category.id} category={category} />
-          ))}
+          {/* Bilingual Dish Search & Category Filter */}
+          <div className="mb-4 sm:mb-6 bg-white rounded-2xl border border-slate-200 p-3 sm:p-4 shadow-2xs flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+            <div className="relative flex-1">
+              <Search
+                size={16}
+                className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none"
+              />
+              <input
+                type="search"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder={t.searchDishesPlaceholder}
+                aria-label={t.searchDishesPlaceholder}
+                className="w-full pl-10 pr-9 py-2.5 text-xs sm:text-sm bg-slate-50 border border-slate-200 rounded-xl text-slate-900 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:ring-2 focus:ring-primary/25 focus:border-primary transition-all"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery('')}
+                  aria-label={t.clearSearch}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded-full text-slate-400 hover:text-slate-700 hover:bg-slate-200/70 cursor-pointer"
+                >
+                  <X size={14} />
+                </button>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2">
+              <select
+                value={selectedCategoryFilter}
+                onChange={(e) => setSelectedCategoryFilter(e.target.value)}
+                aria-label={t.allCategories}
+                className="flex-1 sm:w-56 px-3 py-2.5 text-xs sm:text-sm bg-slate-50 border border-slate-200 rounded-xl text-slate-800 font-medium focus:outline-none focus:bg-white focus:ring-2 focus:ring-primary/25 focus:border-primary cursor-pointer"
+              >
+                <option value="all">{t.allCategories}</option>
+                {categories.map((cat) => (
+                  <option key={cat.id} value={cat.id}>
+                    {categoryName(cat.id, cat.name)}
+                  </option>
+                ))}
+              </select>
+
+              {(searchQuery.trim() || selectedCategoryFilter !== 'all') && (
+                <span className="text-xs font-semibold px-2.5 py-2 rounded-xl bg-orange-50 text-primary border border-orange-200 whitespace-nowrap">
+                  {totalMatchingCount} {t.searchResultsCount}
+                </span>
+              )}
+            </div>
+          </div>
+
+          {totalMatchingCount === 0 ? (
+            <div className="bg-white rounded-2xl border border-slate-200 p-8 sm:p-12 text-center my-6 shadow-2xs">
+              <p className="text-slate-700 font-semibold text-sm sm:text-base mb-3">
+                {t.noSearchResults}
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  setSearchQuery('');
+                  setSelectedCategoryFilter('all');
+                }}
+                className="px-4 py-2 rounded-xl bg-primary text-white text-xs sm:text-sm font-semibold hover:bg-[#c2410c] transition-colors cursor-pointer"
+              >
+                {t.clearSearch}
+              </button>
+            </div>
+          ) : (
+            visibleCategories.map((category) => (
+              <MenuSection
+                key={category.id}
+                category={category}
+                searchQuery={searchQuery}
+              />
+            ))
+          )}
         </section>
 
         {/* Catering Services, About, FAQ & Contact Sections */}

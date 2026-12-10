@@ -1,10 +1,11 @@
 /**
  * generateInvoicePDF — Generates high-resolution downloadable Customer Invoice PDF
- * with native Unicode typography (Tamil & English), logo, payment breakdown, and
- * standard computer-generated document notice on every page.
+ * with native Unicode typography (Tamil & English), item-wise quantities & units,
+ * dynamic category mapping, structured catering venue & address wrapping,
+ * full payment breakdown, and strictly no handwritten signature section.
  */
 import jsPDF from 'jspdf';
-import type { Order, Invoice } from '../types/admin';
+import type { Order, Invoice, OrderItem } from '../types/admin';
 import { siteConfig, getBusinessName } from '../config/site';
 import logoImg from '../assets/LOGO.png';
 import {
@@ -19,10 +20,19 @@ import {
   ensureFontsReady,
   loadImage,
   drawFittedText,
+  wrapCanvasText,
   roundRect,
+  INVOICE_SYSTEM_NOTICE,
   BRAND_COLORS,
   PAGE_GEOMETRY,
 } from './documentHeaderFooter';
+import {
+  getLocalizedDishName,
+  getLocalizedCategoryName,
+  localizeOrderItemNotes,
+  resolveDishCategoryId,
+  formatOrderItemQuantity,
+} from './foodLocalization';
 
 function formatDate(isoDate?: string, isTa = false): string {
   if (!isoDate) return '—';
@@ -40,6 +50,65 @@ function formatDate(isoDate?: string, isTa = false): string {
 
 function formatInr(amount: number): string {
   return `₹ ${(amount || 0).toLocaleString('en-IN')}`;
+}
+
+interface PreparedInvoiceRow {
+  sno: number;
+  dishLines: string[];
+  noteLines: string[];
+  categoryText: string;
+  quantityText: string;
+  unitText: string;
+  height: number;
+}
+
+interface BoxField {
+  label: string;
+  valueLines: string[];
+  highlight?: boolean;
+}
+
+function mergeOrderItemsForInvoice(order: Order): OrderItem[] {
+  const baseItems: OrderItem[] = (order.items || []).map((it) => {
+    const matchedFq = (order.foodQuantities || []).find(
+      (fq) =>
+        (it.dishId && fq.dishId && fq.dishId === it.dishId) ||
+        fq.dishName.trim().toLowerCase() === it.dishName.trim().toLowerCase()
+    );
+    return {
+      ...it,
+      categoryId: resolveDishCategoryId(it.dishId, it.dishName, it.categoryId),
+      quantity:
+        it.quantity !== undefined && it.quantity !== null && Number(it.quantity) > 0
+          ? Number(it.quantity)
+          : matchedFq?.quantity && Number(matchedFq.quantity) > 0
+          ? Number(matchedFq.quantity)
+          : undefined,
+      unit: it.unit || matchedFq?.unit || undefined,
+      notes: it.notes || matchedFq?.note || undefined,
+    };
+  });
+
+  // Add distinct legacy foodQuantities entries only if they are not already present in items
+  (order.foodQuantities || []).forEach((fq) => {
+    const exists = baseItems.some(
+      (it) =>
+        (it.dishId && fq.dishId && it.dishId === fq.dishId) ||
+        it.dishName.trim().toLowerCase() === fq.dishName.trim().toLowerCase()
+    );
+    if (!exists) {
+      baseItems.push({
+        dishId: fq.dishId,
+        dishName: fq.dishName,
+        categoryId: resolveDishCategoryId(fq.dishId, fq.dishName),
+        quantity: fq.quantity > 0 ? Number(fq.quantity) : undefined,
+        unit: fq.unit,
+        notes: fq.note,
+      });
+    }
+  });
+
+  return baseItems;
 }
 
 export async function generateInvoicePDF(
@@ -66,47 +135,263 @@ export async function generateInvoicePDF(
     : paymentStatusCanonical.toUpperCase();
   const displayOrderId = order.orderNumber || order.id;
 
-  // Dynamic layout calculations (account for at least 1 payment history line when empty)
-  const rowH = 38;
-  const maxTableY = 1640;
+  const canvas = document.createElement('canvas');
+  canvas.width = PAGE_WIDTH;
+  canvas.height = PAGE_HEIGHT;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    throw new Error('Canvas 2D context unavailable');
+  }
+
+  // Labels strictly in chosen language
+  const L = {
+    title: isTa ? 'கேட்டரிங் விலைப்பட்டியல் (INVOICE)' : 'CATERING INVOICE & BILL',
+    subtitle: isTa
+      ? 'சுபகாரியங்களுக்கான பாரம்பரிய சுத்த சைவ கேட்டரிங் சர்வீஸ்'
+      : 'Traditional Pure Vegetarian Feast & Catering Services',
+    badgeType: isTa ? 'வாடிக்கையாளர் விலைப்பட்டியல்' : 'CUSTOMER INVOICE',
+    billTo: isTa ? 'வாடிக்கையாளர் & கேட்டரிங் இடம்' : 'CUSTOMER & CATERING LOCATION',
+    orderInfo: isTa ? 'ஆர்டர் & நிகழ்ச்சி விவரங்கள்' : 'ORDER & FUNCTION DETAILS',
+    custName: isTa ? 'வாடிக்கையாளர் பெயர்:' : 'Customer Name:',
+    mobile: isTa ? 'கைப்பேசி எண்:' : 'Mobile Number:',
+    venue: isTa ? 'கேட்டரிங் இடம்:' : 'Catering Location:',
+    address: isTa ? 'நிகழ்ச்சி முகவரி:' : 'Catering Address:',
+    city: isTa ? 'நகரம்:' : 'City:',
+    pinCode: isTa ? 'அஞ்சல் குறியீடு:' : 'PIN Code:',
+    landmark: isTa ? 'அடையாளம்:' : 'Landmark:',
+    guests: isTa ? 'விருந்தினர் எண்ணிக்கை:' : 'Guest Count:',
+    orderNo: isTa ? 'ஆர்டர் எண்:' : 'Order ID:',
+    invNo: isTa ? 'விலைப்பட்டியல் எண்:' : 'Invoice / Revision:',
+    invDate: isTa ? 'விலைப்பட்டியல் தேதி:' : 'Invoice Date:',
+    eventDate: isTa ? 'நிகழ்ச்சி தேதி:' : 'Function Date:',
+    eventType: isTa ? 'நிகழ்வு வகை:' : 'Event Type:',
+    notSpecified: isTa ? 'குறிப்பிடப்படவில்லை' : 'Not specified',
+    tblSno: isTa ? 'வ.எண்' : 'S.No.',
+    tblDish: isTa ? 'உணவு வகை' : 'Food Item / Dish Name',
+    tblCat: isTa ? 'வகை' : 'Category',
+    tblQty: isTa ? 'அளவு' : 'Quantity',
+    tblUnit: isTa ? 'அலகு' : 'Unit',
+    summaryTitle: isTa ? 'கட்டண சுருக்கம் & வரலாறு' : 'PAYMENT SUMMARY & HISTORY',
+    totalAmt: isTa ? 'மொத்த தொகை:' : 'Total Amount:',
+    totalPaid: isTa ? 'செலுத்திய தொகை:' : 'Total Paid:',
+    balanceDue: isTa ? 'மீதமுள்ள தொகை:' : 'Balance Due:',
+    noPayments: isTa ? 'கட்டண வரலாறு:' : 'Payment History:',
+    noPaymentsVal: isTa ? 'பதிவுகள் இல்லை' : 'No payments recorded',
+    notesTitle: isTa ? 'சிறப்பு குறிப்புகள்:' : 'Special Instructions / Notes:',
+    thankYou: isTa
+      ? 'காஞ்சி அம்பாள் கேட்டரிங் சேவையைத் தேர்ந்தெடுத்தமைக்கு நன்றி! சுபநிகழ்ச்சி இனிதே அமைய வாழ்த்துகிறோம்.'
+      : 'Thank you for choosing Kanchi Ambal Catering! We wish you a wonderful and joyous celebration.',
+  };
+
+  // ─── MEASURE METADATA BOXES WITH FULL WRAPPING ───────────────────────────
+  const colW = (PAGE_WIDTH - 110) / 2;
+  ctx.font = 'bold 11.5px "Noto Sans Tamil", "Inter", sans-serif';
+  const measureMaxLabelW = (labels: string[], minOffset: number) => {
+    const maxW = Math.max(...labels.map((lbl) => ctx.measureText(lbl).width));
+    return Math.min(248, Math.max(minOffset, Math.ceil(maxW) + 28));
+  };
+
+  const leftLabelsAll = [L.custName, L.mobile, L.guests, L.venue, L.address, L.city, L.pinCode, L.landmark];
+  const rightLabelsAll = [L.orderNo, L.invNo, L.invDate, L.eventDate, L.eventType];
+  const leftLabelOffset = measureMaxLabelW(leftLabelsAll, 162);
+  const rightLabelOffset = measureMaxLabelW(rightLabelsAll, 156);
+  const leftValMaxW = colW - leftLabelOffset - 16;
+  const rightValMaxW = colW - rightLabelOffset - 16;
+
+  ctx.font = '12px "Noto Sans Tamil", "Inter", sans-serif';
+  const wrapVal = (val: string, maxW: number, font = '12px "Noto Sans Tamil", "Inter", sans-serif') => {
+    ctx.font = font;
+    const wrapped = wrapCanvasText(ctx, val, maxW);
+    return wrapped.length > 0 ? wrapped : ['—'];
+  };
+
+  const hasSavedLocation = Boolean(
+    order.cateringLocation?.trim() ||
+      (order.eventAddress && order.eventAddress.trim() && order.eventAddress.trim().toLowerCase() !== 'not specified') ||
+      order.city?.trim() ||
+      order.pinCode?.trim() ||
+      order.landmark?.trim()
+  );
+
+  const leftFields: BoxField[] = [
+    {
+      label: L.custName,
+      valueLines: wrapVal(order.customerName || '—', leftValMaxW, 'bold 12.5px "Noto Sans Tamil", "Inter", sans-serif'),
+      highlight: true,
+    },
+    {
+      label: L.mobile,
+      valueLines: wrapVal(
+        `${order.mobile || '—'}${order.alternativeMobile ? ` / ${order.alternativeMobile}` : ''}`,
+        leftValMaxW
+      ),
+    },
+    {
+      label: L.guests,
+      valueLines: [
+        order.guestCount !== null && order.guestCount !== undefined && order.guestCount > 0
+          ? `${order.guestCount} ${isTa ? 'விருந்தினர்கள்' : 'Guests'}`
+          : L.notSpecified,
+      ],
+    },
+  ];
+
+  if (order.cateringLocation?.trim()) {
+    leftFields.push({
+      label: L.venue,
+      valueLines: wrapVal(order.cateringLocation.trim(), leftValMaxW, 'bold 12px "Noto Sans Tamil", "Inter", sans-serif'),
+    });
+  }
+  const cleanAddr =
+    order.eventAddress && order.eventAddress.trim().toLowerCase() !== 'not specified'
+      ? order.eventAddress.trim()
+      : '';
+  if (cleanAddr) {
+    leftFields.push({
+      label: L.address,
+      valueLines: wrapVal(cleanAddr, leftValMaxW),
+    });
+  } else if (!hasSavedLocation) {
+    leftFields.push({
+      label: L.address,
+      valueLines: [L.notSpecified],
+    });
+  }
+  if (order.city?.trim()) {
+    const cityCombined = order.pinCode?.trim()
+      ? `${order.city.trim()} - ${order.pinCode.trim()}`
+      : order.city.trim();
+    leftFields.push({ label: L.city, valueLines: wrapVal(cityCombined, leftValMaxW) });
+  } else if (order.pinCode?.trim()) {
+    leftFields.push({ label: L.pinCode, valueLines: wrapVal(order.pinCode.trim(), leftValMaxW) });
+  }
+  if (order.landmark?.trim()) {
+    leftFields.push({ label: L.landmark, valueLines: wrapVal(order.landmark.trim(), leftValMaxW) });
+  }
+
+  const revText =
+    invoice.revisionNumber && invoice.revisionNumber > 1
+      ? `${invoice.id} (Rev #${invoice.revisionNumber})`
+      : invoice.id;
+
+  const rightFields: BoxField[] = [
+    { label: L.orderNo, valueLines: [displayOrderId], highlight: true },
+    { label: L.invNo, valueLines: wrapVal(revText, rightValMaxW) },
+    { label: L.invDate, valueLines: [formatDate(invoice.generatedAt, isTa)] },
+    {
+      label: L.eventDate,
+      valueLines: wrapVal(
+        `${formatDate(order.orderDate, isTa)}${order.deliveryTime ? ` • ${order.deliveryTime}` : ''}`,
+        rightValMaxW
+      ),
+    },
+  ];
+  if (order.eventType?.trim()) {
+    rightFields.push({ label: L.eventType, valueLines: wrapVal(order.eventType.trim(), rightValMaxW) });
+  }
+
+  const computeFieldsHeight = (fields: BoxField[]) => {
+    const linesCount = fields.reduce((sum, f) => sum + Math.max(1, f.valueLines.length), 0);
+    return 36 + linesCount * 20 + Math.max(0, fields.length - 1) * 4 + 12;
+  };
+  const metaBoxH = Math.max(computeFieldsHeight(leftFields), computeFieldsHeight(rightFields), 132);
+
+  // ─── MEASURE ALL TABLE ROWS (5 COLUMNS) ─────────────────────────────────
+  const tableW = PAGE_WIDTH - 90; // 1150
+  const colWidths = [62, 478, 250, 185, 175]; // S.No, Food Item, Category, Quantity, Unit
+  const colX = [
+    45,
+    45 + colWidths[0],
+    45 + colWidths[0] + colWidths[1],
+    45 + colWidths[0] + colWidths[1] + colWidths[2],
+    45 + colWidths[0] + colWidths[1] + colWidths[2] + colWidths[3],
+  ];
+
+  const mergedItems = mergeOrderItemsForInvoice(order);
+  const preparedRows: PreparedInvoiceRow[] = mergedItems.map((itm, idx) => {
+    const localizedDish = getLocalizedDishName(itm.dishId, itm.dishName, lang, itm.dishNameTa);
+    const catId = resolveDishCategoryId(itm.dishId, itm.dishName, itm.categoryId);
+    const categoryText = getLocalizedCategoryName(catId, lang, itm.categoryName);
+    const qtyFmt = formatOrderItemQuantity(itm.quantity, itm.unit, lang);
+    const localizedNotes = localizeOrderItemNotes(itm.notes, lang);
+
+    ctx.font = 'bold 12.5px "Noto Sans Tamil", "Inter", sans-serif';
+    const dishLines = wrapCanvasText(ctx, localizedDish || itm.dishName, colWidths[1] - 24);
+
+    ctx.font = '10.5px "Noto Sans Tamil", "Inter", sans-serif';
+    const noteLines = localizedNotes
+      ? wrapCanvasText(ctx, localizedNotes, colWidths[1] - 28)
+      : [];
+
+    const dishBlockH = dishLines.length * 18;
+    const noteBlockH = noteLines.length > 0 ? noteLines.length * 14 + 4 : 0;
+    const height = Math.max(38, 16 + dishBlockH + noteBlockH);
+
+    return {
+      sno: idx + 1,
+      dishLines: dishLines.length > 0 ? dishLines : [localizedDish || itm.dishName],
+      noteLines,
+      categoryText,
+      quantityText: qtyFmt.quantityText,
+      unitText: qtyFmt.unitText,
+      height,
+    };
+  });
+
+  // Measure Payment Summary & Notes height on final page
   const paymentHistoryRows = Math.max(1, payments.length);
-  const summaryH = 14 + (3 + paymentHistoryRows) * 24 + 135;
+  const cardH = 38 + (3 + paymentHistoryRows) * 24 + 40;
+  ctx.font = '11.5px "Noto Sans Tamil", "Inter", sans-serif';
+  const summaryCardW = 460;
+  const notesW = PAGE_WIDTH - 90 - summaryCardW - 20;
+  const wrappedNotes = order.notes?.trim()
+    ? wrapCanvasText(ctx, order.notes.trim(), notesW - 28)
+    : [];
+  const notesBoxH = wrappedNotes.length > 0 ? 40 + wrappedNotes.length * 16 + 12 : 0;
+  const summaryBlockTotalH = Math.max(cardH, notesBoxH + 38) + 26;
 
-  const p1StartY = 48 + 140 + 16 + 124 + 18 + 36; // 382
-  const p1CapWithSummary = Math.max(8, Math.floor((maxTableY - summaryH - p1StartY) / rowH));
-  const p1CapWithoutSummary = Math.max(12, Math.floor((maxTableY - p1StartY) / rowH));
+  // ─── PAGINATE CLEANLY WITHOUT EMPTY PAGES OR CLIPPING ───────────────────
+  const maxPageBottomY = PAGE_HEIGHT - 98; // safe clear zone above raised footer (1672)
+  const p1TableStartY = 48 + 140 + 16 + metaBoxH + 16 + 38;
+  const pNextTableStartY = 48 + 64 + 14 + 34 + 12 + 38;
 
-  const pNextStartY = 48 + 64 + 14 + 32 + 10 + 36; // 204
-  const pNextCapWithSummary = Math.max(12, Math.floor((maxTableY - summaryH - pNextStartY) / rowH));
-  const pNextCapWithoutSummary = Math.max(16, Math.floor((maxTableY - pNextStartY) / rowH));
+  interface InvoicePage {
+    rows: PreparedInvoiceRow[];
+    showSummary: boolean;
+  }
 
-  // Partition order items into pages dynamically
-  const pages: (typeof order.items)[] = [];
-  if (order.items.length === 0) {
-    pages.push([]);
-  } else if (order.items.length <= p1CapWithSummary) {
-    pages.push(order.items);
+  const pages: InvoicePage[] = [];
+  if (preparedRows.length === 0) {
+    pages.push({ rows: [], showSummary: true });
   } else {
-    let remaining = [...order.items];
-    let pIdx = 0;
-    while (remaining.length > 0) {
-      const isFirst = pIdx === 0;
-      const capWith = isFirst ? p1CapWithSummary : pNextCapWithSummary;
-      const capWithout = isFirst ? p1CapWithoutSummary : pNextCapWithoutSummary;
+    let idx = 0;
+    while (idx < preparedRows.length) {
+      const isFirst = pages.length === 0;
+      const startY = isFirst ? p1TableStartY : pNextTableStartY;
+      let usedY = startY;
+      const pageRows: PreparedInvoiceRow[] = [];
 
-      if (remaining.length <= capWith) {
-        pages.push(remaining);
-        break;
+      while (idx < preparedRows.length) {
+        const nextRow = preparedRows[idx];
+        if (usedY + nextRow.height > maxPageBottomY && pageRows.length > 0) {
+          break;
+        }
+        pageRows.push(nextRow);
+        usedY += nextRow.height;
+        idx++;
       }
 
-      let take = capWithout;
-      const leftOver = remaining.length - take;
-      if (leftOver > 0 && leftOver < 3 && take > 5) {
-        take = take - (3 - leftOver);
+      const isLastRowsPage = idx >= preparedRows.length;
+      if (isLastRowsPage) {
+        if (usedY + summaryBlockTotalH <= maxPageBottomY) {
+          pages.push({ rows: pageRows, showSummary: true });
+        } else {
+          pages.push({ rows: pageRows, showSummary: false });
+          pages.push({ rows: [], showSummary: true });
+        }
+      } else {
+        pages.push({ rows: pageRows, showSummary: false });
       }
-      pages.push(remaining.slice(0, take));
-      remaining = remaining.slice(take);
-      pIdx++;
     }
   }
 
@@ -118,65 +403,16 @@ export async function generateInvoicePDF(
     format: 'a4',
   });
 
-  const canvas = document.createElement('canvas');
-  canvas.width = PAGE_WIDTH;
-  canvas.height = PAGE_HEIGHT;
-  const ctx = canvas.getContext('2d');
-
-  if (!ctx) {
-    throw new Error('Canvas 2D context unavailable');
-  }
-
-  // Multilingual strings
-  const L = {
-    title: isTa ? 'கேட்டரிங் ரசீது (INVOICE)' : 'CATERING INVOICE & BILL',
-    subtitle: isTa
-      ? 'சுபகாரியங்களுக்கான பாரம்பரிய சுத்த சைவ கேட்டரிங் சர்வீஸ்'
-      : 'Traditional Pure Vegetarian Feast & Catering Services',
-    badgeType: isTa ? 'வாடிக்கையாளர் ரசீது' : 'CUSTOMER INVOICE',
-    billTo: isTa ? 'வாடிக்கையாளர் விவரங்கள்' : 'CUSTOMER & BILLING DETAILS',
-    orderInfo: isTa ? 'ஆர்டர் & விசேஷ விவரங்கள்' : 'ORDER & FUNCTION DETAILS',
-    custName: isTa ? 'பெயர்:' : 'Customer Name:',
-    mobile: isTa ? 'கைப்பேசி:' : 'Mobile Number:',
-    address: isTa ? 'முகவரி / மண்டபம்:' : 'Event Address:',
-    guests: isTa ? 'நபர்கள் எண்ணிக்கை:' : 'Guests Count:',
-    orderNo: isTa ? 'ஆர்டர் எண்:' : 'Order ID:',
-    invDate: isTa ? 'ரசீது தேதி:' : 'Invoice Date:',
-    eventDate: isTa ? 'விசேஷ தேதி:' : 'Function Date:',
-    eventType: isTa ? 'நிகழ்ச்சி வகை:' : 'Event Type:',
-    tblSno: isTa ? 'வ.எண்' : 'S.No.',
-    tblDish: isTa ? 'உணவு வகை / பதார்த்தம்' : 'Food Item / Dish Name',
-    tblCat: isTa ? 'வகை (Category)' : 'Category',
-    summaryTitle: isTa ? 'பணம் செலுத்திய விவரங்கள் & கட்டண சுருக்கம்' : 'PAYMENT SUMMARY & HISTORY',
-    totalAmt: isTa ? 'மொத்த தொகை:' : 'Total Amount:',
-    totalPaid: isTa ? 'செலுத்திய தொகை:' : 'Total Paid:',
-    balanceDue: isTa ? 'மீதமுள்ள தொகை:' : 'Balance Due:',
-    noPayments: isTa ? 'பணம் செலுத்திய விவரங்கள்:' : 'Payment History:',
-    noPaymentsVal: isTa ? 'பதிவுகள் இல்லை' : 'No payments recorded',
-    notesTitle: isTa ? 'குறிப்புகள் (Customer Notes):' : 'Special Instructions / Notes:',
-    thankYou: isTa
-      ? 'காஞ்சி அம்பாள் கேட்டரிங் சேவையைத் தேர்ந்தெடுத்தமைக்கு நன்றி! சுபநிகழ்ச்சி இனிதே அமைய வாழ்த்துகிறோம்.'
-      : 'Thank you for choosing Kanchi Ambal Catering! We wish you a wonderful and joyous celebration.',
-  };
-
-  let runningItemOffset = 0;
-
   for (let pageIdx = 0; pageIdx < totalPages; pageIdx++) {
-    const pageItems = pages[pageIdx];
-    const startIdx = runningItemOffset;
-    runningItemOffset += pageItems.length;
+    const pageSpec = pages[pageIdx];
 
-    // Clear background
     ctx.fillStyle = '#FFFFFF';
     ctx.fillRect(0, 0, PAGE_WIDTH, PAGE_HEIGHT);
-
-    // Decorative Borders
     renderDecorativePageFrame(ctx, PAGE_WIDTH, PAGE_HEIGHT);
 
     let y = 48;
 
     if (pageIdx === 0) {
-      // ─── TOP HEADER (Page 1) ────────────────────────────────
       y = renderDocumentHeader({
         ctx,
         pageWidth: PAGE_WIDTH,
@@ -193,103 +429,45 @@ export async function generateInvoicePDF(
         contactText: `Ph: +91 ${siteConfig.whatsappNumber}  •  Kanchipuram, Tamil Nadu`,
       });
 
-      // ─── BILL TO & ORDER METADATA (Page 1) ──────────────────
-      const colW = (PAGE_WIDTH - 110) / 2;
-      const boxH = 124;
+      const drawBox = (
+        x: number,
+        headerTitle: string,
+        fields: BoxField[],
+        labelOffset: number
+      ) => {
+        ctx.fillStyle = '#F8FAFC';
+        ctx.fillRect(x, y, colW, metaBoxH);
+        ctx.strokeStyle = '#E2E8F0';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(x, y, colW, metaBoxH);
 
-      // Box 1: Customer Details
-      ctx.fillStyle = '#F8FAFC';
-      ctx.fillRect(45, y, colW, boxH);
-      ctx.strokeStyle = '#E2E8F0';
-      ctx.lineWidth = 1;
-      ctx.strokeRect(45, y, colW, boxH);
-
-      ctx.fillStyle = BRAND_COLORS.darkNavy;
-      ctx.fillRect(45, y, colW, 26);
-      ctx.fillStyle = '#FFFFFF';
-      ctx.font = 'bold 12.5px "Noto Sans Tamil", "Inter", sans-serif';
-      ctx.fillText(L.billTo, 58, y + 18);
-
-      let cy = y + 46;
-      ctx.fillStyle = BRAND_COLORS.textBody;
-      ctx.font = 'bold 12px "Noto Sans Tamil", "Inter", sans-serif';
-      ctx.fillText(L.custName, 58, cy);
-      drawFittedText(ctx, order.customerName, 185, cy, colW - 195, 13, 11, '"Noto Sans Tamil", "Inter", sans-serif', 'bold', BRAND_COLORS.textDark, 'left');
-
-      cy += 24;
-      ctx.font = 'bold 12px "Noto Sans Tamil", "Inter", sans-serif';
-      ctx.fillStyle = BRAND_COLORS.textBody;
-      ctx.fillText(L.mobile, 58, cy);
-      ctx.font = '13px "Inter", sans-serif';
-      ctx.fillStyle = BRAND_COLORS.textDark;
-      ctx.fillText(order.mobile || '—', 185, cy);
-
-      if (order.eventAddress) {
-        cy += 24;
+        ctx.fillStyle = BRAND_COLORS.darkNavy;
+        ctx.fillRect(x, y, colW, 26);
+        ctx.fillStyle = '#FFFFFF';
         ctx.font = 'bold 12px "Noto Sans Tamil", "Inter", sans-serif';
-        ctx.fillStyle = BRAND_COLORS.textBody;
-        ctx.fillText(L.address, 58, cy);
-        drawFittedText(ctx, order.eventAddress, 185, cy, colW - 195, 12, 10, '"Noto Sans Tamil", "Inter", sans-serif', 'normal', BRAND_COLORS.textDark, 'left');
-      }
+        ctx.fillText(headerTitle, x + 14, y + 18);
 
-      if (order.guestCount) {
-        cy += 24;
-        ctx.font = 'bold 12px "Noto Sans Tamil", "Inter", sans-serif';
-        ctx.fillStyle = BRAND_COLORS.textBody;
-        ctx.fillText(L.guests, 58, cy);
-        ctx.font = '12px "Noto Sans Tamil", "Inter", sans-serif';
-        ctx.fillStyle = BRAND_COLORS.textDark;
-        ctx.fillText(`${order.guestCount} ${isTa ? 'நபர்கள்' : 'Guests'}`, 185, cy);
-      }
+        let fy = y + 46;
+        for (const f of fields) {
+          ctx.fillStyle = BRAND_COLORS.textBody;
+          ctx.font = 'bold 11.5px "Noto Sans Tamil", "Inter", sans-serif';
+          ctx.fillText(f.label, x + 14, fy);
 
-      // Box 2: Order & Function Details
-      const rightX = 45 + colW + 20;
-      ctx.fillStyle = '#F8FAFC';
-      ctx.fillRect(rightX, y, colW, boxH);
-      ctx.strokeStyle = '#E2E8F0';
-      ctx.strokeRect(rightX, y, colW, boxH);
+          f.valueLines.forEach((line, lIdx) => {
+            ctx.font = f.highlight
+              ? 'bold 12.5px "Noto Sans Tamil", "Inter", sans-serif'
+              : '12px "Noto Sans Tamil", "Inter", sans-serif';
+            ctx.fillStyle = f.highlight ? BRAND_COLORS.primary : BRAND_COLORS.textDark;
+            ctx.fillText(line, x + labelOffset, fy + lIdx * 20);
+          });
+          fy += f.valueLines.length * 20 + 4;
+        }
+      };
 
-      ctx.fillStyle = BRAND_COLORS.darkNavy;
-      ctx.fillRect(rightX, y, colW, 26);
-      ctx.fillStyle = '#FFFFFF';
-      ctx.font = 'bold 12.5px "Noto Sans Tamil", "Inter", sans-serif';
-      ctx.fillText(L.orderInfo, rightX + 14, y + 18);
-
-      let dy = y + 46;
-      ctx.fillStyle = BRAND_COLORS.textBody;
-      ctx.font = 'bold 12px "Noto Sans Tamil", "Inter", sans-serif';
-      ctx.fillText(L.orderNo, rightX + 14, dy);
-      ctx.font = 'bold 13px "Inter", sans-serif';
-      ctx.fillStyle = BRAND_COLORS.primary;
-      ctx.fillText(displayOrderId, rightX + 160, dy);
-
-      dy += 24;
-      ctx.font = 'bold 12px "Noto Sans Tamil", "Inter", sans-serif';
-      ctx.fillStyle = BRAND_COLORS.textBody;
-      ctx.fillText(L.invDate, rightX + 14, dy);
-      ctx.font = '12px "Inter", sans-serif';
-      ctx.fillStyle = BRAND_COLORS.textDark;
-      ctx.fillText(formatDate(invoice.generatedAt, isTa), rightX + 160, dy);
-
-      dy += 24;
-      ctx.font = 'bold 12px "Noto Sans Tamil", "Inter", sans-serif';
-      ctx.fillStyle = BRAND_COLORS.textBody;
-      ctx.fillText(L.eventDate, rightX + 14, dy);
-      ctx.font = '12px "Inter", sans-serif';
-      ctx.fillStyle = BRAND_COLORS.textDark;
-      ctx.fillText(formatDate(order.orderDate, isTa), rightX + 160, dy);
-
-      if (order.eventType) {
-        dy += 24;
-        ctx.font = 'bold 12px "Noto Sans Tamil", "Inter", sans-serif';
-        ctx.fillStyle = BRAND_COLORS.textBody;
-        ctx.fillText(L.eventType, rightX + 14, dy);
-        drawFittedText(ctx, order.eventType, rightX + 160, dy, colW - 170, 12, 10, '"Noto Sans Tamil", "Inter", sans-serif', 'normal', BRAND_COLORS.textDark, 'left');
-      }
-
-      y += boxH + 18;
+      drawBox(45, L.billTo, leftFields, leftLabelOffset);
+      drawBox(45 + colW + 20, L.orderInfo, rightFields, rightLabelOffset);
+      y += metaBoxH + 16;
     } else {
-      // Compact header on subsequent pages
       y = renderCompactDocumentHeader({
         ctx,
         pageWidth: PAGE_WIDTH,
@@ -301,108 +479,163 @@ export async function generateInvoicePDF(
         docNumber: invoice.id,
       });
 
-      // Continuation strip
       ctx.fillStyle = '#F8FAFC';
-      ctx.fillRect(45, y, PAGE_WIDTH - 90, 32);
+      ctx.fillRect(45, y, PAGE_WIDTH - 90, 34);
       ctx.strokeStyle = '#E2E8F0';
-      ctx.strokeRect(45, y, PAGE_WIDTH - 90, 32);
+      ctx.strokeRect(45, y, PAGE_WIDTH - 90, 34);
 
       ctx.fillStyle = BRAND_COLORS.textMuted;
       ctx.font = 'bold 12px "Noto Sans Tamil", "Inter", sans-serif';
       ctx.fillText(
         `${bizName} — ${invoice.id} (${isTa ? 'பக்கம்' : 'Page'} ${pageIdx + 1} ${isTa ? '/' : 'of'} ${totalPages})`,
         60,
-        y + 21
+        y + 22
       );
 
-      y += 42;
+      y += 46;
     }
 
-    // ─── ITEMS TABLE ──────────────────────────────────────────
-    const tableW = PAGE_WIDTH - 90;
-    const colWidths = [70, 680, 400];
-    const colX = [45, 45 + colWidths[0], 45 + colWidths[0] + colWidths[1]];
+    // ─── ITEMS TABLE (5 COLUMNS, REPEATED ON EVERY ITEMS PAGE) ───────────────
+    if (pageSpec.rows.length > 0 || pageIdx === 0) {
+      ctx.fillStyle = BRAND_COLORS.primary;
+      ctx.fillRect(45, y, tableW, 38);
 
-    // Table Header
-    ctx.fillStyle = BRAND_COLORS.primary;
-    ctx.fillRect(45, y, tableW, 36);
+      ctx.fillStyle = '#FFFFFF';
+      ctx.font = 'bold 12px "Noto Sans Tamil", "Inter", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(L.tblSno, colX[0] + colWidths[0] / 2, y + 24);
+      ctx.textAlign = 'left';
+      ctx.fillText(L.tblDish, colX[1] + 12, y + 24);
+      ctx.fillText(L.tblCat, colX[2] + 12, y + 24);
+      ctx.textAlign = 'right';
+      ctx.fillText(L.tblQty, colX[3] + colWidths[3] - 14, y + 24);
+      ctx.textAlign = 'center';
+      ctx.fillText(L.tblUnit, colX[4] + colWidths[4] / 2, y + 24);
+      ctx.textAlign = 'left';
 
-    ctx.fillStyle = '#FFFFFF';
-    ctx.font = 'bold 12px "Noto Sans Tamil", "Inter", sans-serif';
-    ctx.fillText(L.tblSno, colX[0] + 16, y + 23);
-    ctx.fillText(L.tblDish, colX[1] + 14, y + 23);
-    ctx.fillText(L.tblCat, colX[2] + 14, y + 23);
+      y += 38;
 
-    y += 36;
+      if (pageSpec.rows.length === 0) {
+        ctx.fillStyle = '#F8FAFC';
+        ctx.fillRect(45, y, tableW, 44);
+        ctx.strokeStyle = '#E2E8F0';
+        ctx.strokeRect(45, y, tableW, 44);
+        ctx.fillStyle = BRAND_COLORS.textMuted;
+        ctx.font = 'italic 12px "Noto Sans Tamil", "Inter", sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText(
+          isTa ? 'உணவு வகைகள் எதுவும் பதிவு செய்யப்படவில்லை.' : 'No food items recorded on this order.',
+          PAGE_WIDTH / 2,
+          y + 27
+        );
+        ctx.textAlign = 'left';
+        y += 44;
+      } else {
+        for (let r = 0; r < pageSpec.rows.length; r++) {
+          const row = pageSpec.rows[r];
+          const isAlt = r % 2 === 1;
 
-    // Table Rows
-    for (let r = 0; r < pageItems.length; r++) {
-      const itm = pageItems[r];
-      const isAlt = r % 2 === 1;
+          ctx.fillStyle = isAlt ? '#F8FAFC' : '#FFFFFF';
+          ctx.fillRect(45, y, tableW, row.height);
+          ctx.strokeStyle = '#E2E8F0';
+          ctx.lineWidth = 1;
+          ctx.strokeRect(45, y, tableW, row.height);
 
-      ctx.fillStyle = isAlt ? '#F8FAFC' : '#FFFFFF';
-      ctx.fillRect(45, y, tableW, rowH);
-      ctx.strokeStyle = '#E2E8F0';
-      ctx.lineWidth = 1;
-      ctx.strokeRect(45, y, tableW, rowH);
+          // Subtle vertical column dividers for clarity
+          ctx.beginPath();
+          for (let c = 1; c < colX.length; c++) {
+            ctx.moveTo(colX[c], y);
+            ctx.lineTo(colX[c], y + row.height);
+          }
+          ctx.stroke();
 
-      // S.No
-      ctx.fillStyle = BRAND_COLORS.textMuted;
-      ctx.font = 'bold 12px "Inter", sans-serif';
-      ctx.fillText(String(startIdx + r + 1), colX[0] + 20, y + 24);
+          // Col 0: S.No
+          ctx.fillStyle = BRAND_COLORS.textMuted;
+          ctx.font = 'bold 12px "Inter", sans-serif';
+          ctx.textAlign = 'center';
+          ctx.fillText(String(row.sno), colX[0] + colWidths[0] / 2, y + 23);
 
-      // Dish Name (Fitted to width)
-      const dishDisplayName = itm.quantity && (itm.dishName.toLowerCase().includes('normal meal') || itm.dishId === 'ms_normal')
-        ? `${itm.dishName} (${itm.quantity} ${isTa ? 'நபர்கள்' : 'Plates'})`
-        : itm.dishName;
+          // Col 1: Food Item + Optional Sub-items / Notes
+          ctx.textAlign = 'left';
+          ctx.fillStyle = BRAND_COLORS.textDark;
+          ctx.font = 'bold 12.5px "Noto Sans Tamil", "Inter", sans-serif';
+          row.dishLines.forEach((line, lIdx) => {
+            ctx.fillText(line, colX[1] + 12, y + 22 + lIdx * 18);
+          });
 
-      drawFittedText(
-        ctx,
-        dishDisplayName,
-        colX[1] + 14,
-        y + 24,
-        colWidths[1] - 28,
-        13,
-        10,
-        '"Noto Sans Tamil", "Inter", sans-serif',
-        'bold',
-        BRAND_COLORS.textDark,
-        'left'
-      );
+          if (row.noteLines.length > 0) {
+            const notesStartY = y + 22 + row.dishLines.length * 18;
+            ctx.fillStyle = BRAND_COLORS.textMuted;
+            ctx.font = '10.5px "Noto Sans Tamil", "Inter", sans-serif';
+            row.noteLines.forEach((nLine, nIdx) => {
+              ctx.fillText(nLine, colX[1] + 14, notesStartY + nIdx * 14);
+            });
+          }
 
-      // Category Name
-      const catFormatted = (itm.categoryId || '')
-        .replace(/-/g, ' ')
-        .replace(/\b\w/g, (c) => c.toUpperCase());
-      drawFittedText(
-        ctx,
-        catFormatted,
-        colX[2] + 14,
-        y + 24,
-        colWidths[2] - 28,
-        12,
-        10,
-        '"Noto Sans Tamil", "Inter", sans-serif',
-        'normal',
-        BRAND_COLORS.textBody,
-        'left'
-      );
+          // Col 2: Category
+          drawFittedText(
+            ctx,
+            row.categoryText,
+            colX[2] + 12,
+            y + 23,
+            colWidths[2] - 24,
+            12,
+            9.5,
+            '"Noto Sans Tamil", "Inter", sans-serif',
+            'normal',
+            BRAND_COLORS.textBody,
+            'left'
+          );
 
-      y += rowH;
+          // Col 3: Quantity (Right-aligned)
+          const isUnsetQty =
+            row.quantityText === L.notSpecified ||
+            row.quantityText === 'Not specified' ||
+            row.quantityText === 'குறிப்பிடப்படவில்லை';
+          drawFittedText(
+            ctx,
+            row.quantityText,
+            colX[3] + colWidths[3] - 14,
+            y + 23,
+            colWidths[3] - 24,
+            isUnsetQty ? 10.5 : 12.5,
+            9,
+            '"Noto Sans Tamil", "Inter", sans-serif',
+            isUnsetQty ? 'italic' : 'bold',
+            isUnsetQty ? BRAND_COLORS.textMuted : BRAND_COLORS.textDark,
+            'right'
+          );
+
+          // Col 4: Unit (Centered)
+          drawFittedText(
+            ctx,
+            isUnsetQty ? '—' : row.unitText,
+            colX[4] + colWidths[4] / 2,
+            y + 23,
+            colWidths[4] - 20,
+            11.5,
+            9,
+            '"Noto Sans Tamil", "Inter", sans-serif',
+            'bold',
+            isUnsetQty ? BRAND_COLORS.textSubtle : BRAND_COLORS.primaryDark,
+            'center'
+          );
+
+          ctx.textAlign = 'left';
+          y += row.height;
+        }
+      }
     }
 
-    // ─── PAYMENT SUMMARY (Final Page Only) ───────────────────
-    if (pageIdx === totalPages - 1) {
-      y += 18;
-
-      const summaryCardW = 460;
+    // ─── PAYMENT SUMMARY & NOTES (NO SIGNATURE BOX EVER) ────────────────────
+    if (pageSpec.showSummary) {
+      y += 20;
       const summaryCardX = PAGE_WIDTH - 45 - summaryCardW;
 
-      // Left Box: Special Notes & Thank You
-      const notesW = summaryCardX - 45 - 20;
-      if (order.notes && order.notes.trim()) {
+      // Left Column: Special Notes + Thank You Message
+      if (wrappedNotes.length > 0) {
         ctx.fillStyle = '#FFF7ED';
-        roundRect(ctx, 45, y, notesW, 90, 8);
+        roundRect(ctx, 45, y, notesW, notesBoxH, 8);
         ctx.fill();
         ctx.strokeStyle = BRAND_COLORS.borderWarm;
         ctx.lineWidth = 1;
@@ -410,20 +643,24 @@ export async function generateInvoicePDF(
 
         ctx.fillStyle = BRAND_COLORS.primaryDark;
         ctx.font = 'bold 12px "Noto Sans Tamil", "Inter", sans-serif';
-        ctx.fillText(`★ ${L.notesTitle}`, 58, y + 26);
+        ctx.fillText(`★ ${L.notesTitle}`, 58, y + 24);
 
         ctx.fillStyle = BRAND_COLORS.textBody;
-        ctx.font = '12px "Noto Sans Tamil", "Inter", sans-serif';
-        const notesStr = order.notes.length > 180 ? order.notes.substring(0, 178) + '…' : order.notes;
-        ctx.fillText(notesStr, 58, y + 52);
+        ctx.font = '11.5px "Noto Sans Tamil", "Inter", sans-serif';
+        wrappedNotes.forEach((nLine, nIdx) => {
+          ctx.fillText(nLine, 58, y + 46 + nIdx * 16);
+        });
       }
 
-      // Thank You Message
-      ctx.fillStyle = BRAND_COLORS.textMuted;
+      const thankYouY = wrappedNotes.length > 0 ? y + notesBoxH + 22 : y + 22;
       ctx.font = 'italic 11.5px "Noto Sans Tamil", "Inter", sans-serif';
-      ctx.fillText(L.thankYou, 45, y + 120);
+      const tyLines = wrapCanvasText(ctx, L.thankYou, notesW);
+      ctx.fillStyle = BRAND_COLORS.textMuted;
+      tyLines.forEach((tLine, tIdx) => {
+        ctx.fillText(tLine, 45, thankYouY + tIdx * 16);
+      });
 
-      // Right Box: Financials Card
+      // Right Column: Payment Summary Card
       const payRows: [string, string, boolean][] = [
         [L.totalAmt, formatInr(summary.totalAmount), true],
       ];
@@ -444,7 +681,6 @@ export async function generateInvoicePDF(
       payRows.push([L.totalPaid, formatInr(totalPaid), true]);
       payRows.push([L.balanceDue, formatInr(balanceDue), true]);
 
-      const cardH = 34 + payRows.length * 24 + 36;
       ctx.fillStyle = BRAND_COLORS.cardBg;
       roundRect(ctx, summaryCardX, y, summaryCardW, cardH, 8);
       ctx.fill();
@@ -452,16 +688,15 @@ export async function generateInvoicePDF(
       ctx.lineWidth = 1.5;
       ctx.stroke();
 
-      // Card Header
       ctx.fillStyle = BRAND_COLORS.primary;
-      roundRect(ctx, summaryCardX, y, summaryCardW, 30, 8);
+      roundRect(ctx, summaryCardX, y, summaryCardW, 32, 8);
       ctx.fill();
-      ctx.fillRect(summaryCardX, y + 16, summaryCardW, 14);
+      ctx.fillRect(summaryCardX, y + 18, summaryCardW, 14);
 
       ctx.fillStyle = '#FFFFFF';
       ctx.font = 'bold 12px "Noto Sans Tamil", "Inter", sans-serif';
       ctx.textAlign = 'center';
-      ctx.fillText(L.summaryTitle, summaryCardX + summaryCardW / 2, y + 20);
+      ctx.fillText(L.summaryTitle, summaryCardX + summaryCardW / 2, y + 21);
       ctx.textAlign = 'left';
 
       let py = y + 54;
@@ -471,7 +706,7 @@ export async function generateInvoicePDF(
           label,
           summaryCardX + 18,
           py,
-          summaryCardW - 145,
+          summaryCardW - 150,
           isBold ? 12 : 11.5,
           9.5,
           '"Noto Sans Tamil", "Inter", sans-serif',
@@ -480,7 +715,9 @@ export async function generateInvoicePDF(
           'left'
         );
 
-        ctx.font = isBold ? 'bold 13px "Noto Sans Tamil", "Inter", sans-serif' : '12px "Noto Sans Tamil", "Inter", sans-serif';
+        ctx.font = isBold
+          ? 'bold 13px "Noto Sans Tamil", "Inter", sans-serif'
+          : '12px "Noto Sans Tamil", "Inter", sans-serif';
         ctx.fillStyle = isBold ? BRAND_COLORS.primary : BRAND_COLORS.textDark;
         ctx.textAlign = 'right';
         ctx.fillText(val, summaryCardX + summaryCardW - 18, py);
@@ -496,7 +733,6 @@ export async function generateInvoicePDF(
         py += 24;
       }
 
-      // Status Pill (Strict Red / Orange / Green matching Unpaid / Partially Paid / Paid)
       const statusBg =
         paymentStatusCanonical === 'Paid'
           ? '#16A34A'
@@ -504,7 +740,7 @@ export async function generateInvoicePDF(
           ? '#EA580C'
           : '#DC2626';
       ctx.fillStyle = statusBg;
-      roundRect(ctx, summaryCardX + 18, py + 2, summaryCardW - 36, 26, 6);
+      roundRect(ctx, summaryCardX + 18, py + 4, summaryCardW - 36, 26, 6);
       ctx.fill();
 
       const badgeLabel = isTa ? `நிலை: ${paymentStatusDisplay}` : `STATUS: ${paymentStatusDisplay}`;
@@ -512,7 +748,7 @@ export async function generateInvoicePDF(
         ctx,
         badgeLabel,
         summaryCardX + summaryCardW / 2,
-        py + 19,
+        py + 21,
         summaryCardW - 48,
         12,
         9.5,
@@ -523,7 +759,7 @@ export async function generateInvoicePDF(
       );
     }
 
-    // ─── FOOTER ON EVERY PAGE ─────────────────────────────────
+    // ─── SYSTEM-GENERATED INVOICE FOOTER NOTICE ON EVERY PAGE ───────────────
     renderDocumentFooter({
       ctx,
       pageWidth: PAGE_WIDTH,
@@ -533,9 +769,9 @@ export async function generateInvoicePDF(
       totalPages,
       docNumber: invoice.id,
       bizName,
+      customNotice: INVOICE_SYSTEM_NOTICE[isTa ? 'ta' : 'en'],
     });
 
-    // Convert Canvas to Image & Add to jsPDF
     const pageDataUrl = canvas.toDataURL('image/jpeg', 0.95);
     if (pageIdx > 0) {
       pdf.addPage();
@@ -543,6 +779,5 @@ export async function generateInvoicePDF(
     pdf.addImage(pageDataUrl, 'JPEG', 0, 0, 210, 297, undefined, 'FAST');
   }
 
-  // Exact download filename using human-friendly Order Number + Invoice Number
   pdf.save(`Kanchi-Ambal-Invoice-${displayOrderId}-${invoice.id}.pdf`);
 }

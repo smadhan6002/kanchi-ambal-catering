@@ -1,9 +1,23 @@
 /**
  * invoiceService — Invoice persistence & historical revision tracking with Supabase & local storage.
+ *
+ * Strictly aligned with verified live `public.invoices` schema:
+ * - id (UUID PK)
+ * - order_id (UUID FK -> orders.id)
+ * - invoice_number (TEXT UNIQUE)
+ * - invoice_date (DATE / TIMESTAMPTZ)
+ * - total_amount (NUMERIC)
+ * - created_at (TIMESTAMPTZ)
+ *
+ * Rich snapshot metadata (revisionNumber, paidAmount, balanceAmount, paymentStatus, paymentSnapshot,
+ * generatedAt) is persisted in `localStorage` + `site_settings` (`setting_key: 'kanchi_invoice_snapshots'`)
+ * and automatically merges onto DB rows — preventing HTTP 400 schema errors and HTTP 409 duplicate
+ * invoice number conflicts under double-click or multi-admin concurrency.
  */
 import type { Invoice, Order } from '../types/admin';
 import { supabase, isSupabaseConfigured, hasAuthenticatedSession } from '../lib/supabase';
 import { orderService } from './orderService';
+import { fetchVerifiedSiteSetting, upsertVerifiedSiteSetting } from './settingsService';
 import {
   calculateOrderPaymentSummary,
   normalizePaymentStatus,
@@ -12,6 +26,24 @@ import {
 
 const INVOICES_KEY = 'annapoorna_invoices';
 const INV_COUNTER_KEY = 'annapoorna_invoice_counter';
+const INV_SNAPSHOTS_KEY = 'kanchi_invoice_snapshots_v1';
+const SITE_SETTING_SNAPSHOTS_KEY = 'kanchi_invoice_snapshots';
+
+const invoiceLocks = new Map<string, Promise<unknown>>();
+
+function withInvoiceLock<T>(orderUuid: string, fn: () => Promise<T>): Promise<T> {
+  const prev = invoiceLocks.get(orderUuid) || Promise.resolve();
+  const next = prev.catch(() => {}).then(fn);
+  const cleanup = next
+    .catch(() => {})
+    .finally(() => {
+      if (invoiceLocks.get(orderUuid) === cleanup) {
+        invoiceLocks.delete(orderUuid);
+      }
+    });
+  invoiceLocks.set(orderUuid, cleanup);
+  return next;
+}
 
 export function generateUUID(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -24,91 +56,206 @@ export function generateUUID(): string {
   });
 }
 
-function getCounter(existingInvoices: Invoice[] = []): number {
-  let max = parseInt(localStorage.getItem(INV_COUNTER_KEY) || '0', 10);
-  for (const inv of existingInvoices) {
-    const match = (inv.id || '').match(/^INV-(\d+)/i);
+type StoredSnapshot = Pick<
+  Invoice,
+  | 'orderNumber'
+  | 'revisionNumber'
+  | 'totalAmount'
+  | 'paidAmount'
+  | 'balanceAmount'
+  | 'paymentStatus'
+  | 'paymentSnapshot'
+  | 'generatedAt'
+>;
+
+function getLocalSnapshotMap(): Record<string, StoredSnapshot> {
+  try {
+    return JSON.parse(localStorage.getItem(INV_SNAPSHOTS_KEY) || '{}') as Record<string, StoredSnapshot>;
+  } catch {
+    return {};
+  }
+}
+
+function saveLocalSnapshotMap(map: Record<string, StoredSnapshot>): void {
+  try {
+    localStorage.setItem(INV_SNAPSHOTS_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage quota failures
+  }
+}
+
+async function fetchRemoteSnapshotMap(): Promise<Record<string, StoredSnapshot>> {
+  if (!isSupabaseConfigured || !(await hasAuthenticatedSession())) {
+    return getLocalSnapshotMap();
+  }
+  try {
+    const remote = await fetchVerifiedSiteSetting<Record<string, StoredSnapshot>>(SITE_SETTING_SNAPSHOTS_KEY);
+    if (remote && typeof remote === 'object') {
+      const merged = {
+        ...getLocalSnapshotMap(),
+        ...remote,
+      };
+      saveLocalSnapshotMap(merged);
+      return merged;
+    }
+  } catch {
+    // non-fatal snapshot read
+  }
+  return getLocalSnapshotMap();
+}
+
+async function persistSnapshotEntry(invoiceNum: string, snapshot: StoredSnapshot): Promise<void> {
+  const merged = {
+    ...getLocalSnapshotMap(),
+    [invoiceNum]: snapshot,
+  };
+  saveLocalSnapshotMap(merged);
+
+  if (isSupabaseConfigured && (await hasAuthenticatedSession())) {
+    try {
+      await upsertVerifiedSiteSetting(SITE_SETTING_SNAPSHOTS_KEY, merged);
+    } catch {
+      // Snapshot already preserved in local cache
+    }
+  }
+}
+
+function parseRevisionFromInvoiceNumber(invNum?: string | null): number {
+  const match = String(invNum || '').match(/-R(\d+)$/i);
+  if (match) {
+    const parsed = parseInt(match[1], 10);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  return 1;
+}
+
+function extractMaxBaseInvoiceSeq(invoiceNumbers: string[]): number {
+  let max = parseInt(localStorage.getItem(INV_COUNTER_KEY) || '0', 10) || 0;
+  for (const raw of invoiceNumbers) {
+    const match = String(raw || '').match(/^INV-(\d+)/i);
     if (match) {
       const parsed = parseInt(match[1], 10);
-      if (!isNaN(parsed) && parsed > max) max = parsed;
+      if (!Number.isNaN(parsed) && parsed > max) {
+        max = parsed;
+      }
     }
   }
   return max;
 }
 
-function generateInvoiceNumber(existingInvoices: Invoice[] = []): string {
-  const n = getCounter(existingInvoices) + 1;
-  localStorage.setItem(INV_COUNTER_KEY, String(n));
-  return `INV-${String(n).padStart(4, '0')}`;
-}
-
-function isMissingColumnError(err: { code?: string; message?: string } | null | undefined): boolean {
+function isUniqueConflictError(err: { code?: string; message?: string } | null | undefined): boolean {
   if (!err) return false;
-  const code = err.code || '';
-  const msg = (err.message || '').toLowerCase();
-  return code === '42703' || code === 'PGRST204' || msg.includes('does not exist') || msg.includes('could not find');
+  const code = String(err.code || '');
+  const msg = String(err.message || '').toLowerCase();
+  return code === '23505' || msg.includes('duplicate key') || msg.includes('unique constraint') || msg.includes('409');
 }
 
-function mapRowToInvoice(row: Record<string, any>): Invoice {
+function mapRowToInvoice(
+  row: Record<string, any>,
+  snapshotMap: Record<string, StoredSnapshot> = getLocalSnapshotMap()
+): Invoice {
+  const invNum = String(row.invoice_number || row.id);
+  const snap = snapshotMap[invNum];
+  const revFromRow = row.revision_number ? Number(row.revision_number) : undefined;
+  const parsedRev = parseRevisionFromInvoiceNumber(invNum);
+
   return {
-    id: String(row.invoice_number || row.id),
+    id: invNum,
     dbId: row.id ? String(row.id) : undefined,
     orderId: String(row.order_id),
-    orderNumber: row.order_number ? String(row.order_number) : undefined,
-    revisionNumber: row.revision_number ? Number(row.revision_number) : 1,
-    totalAmount: row.total_amount !== null && row.total_amount !== undefined ? roundCurrency(row.total_amount) : undefined,
-    paidAmount: row.paid_amount !== null && row.paid_amount !== undefined ? roundCurrency(row.paid_amount) : undefined,
-    balanceAmount: row.balance_amount !== null && row.balance_amount !== undefined ? roundCurrency(row.balance_amount) : undefined,
-    paymentStatus: row.payment_status ? normalizePaymentStatus(row.payment_status) : undefined,
-    paymentSnapshot: Array.isArray(row.payment_snapshot) ? row.payment_snapshot : undefined,
-    generatedAt: String(row.generated_at || row.created_at || row.invoice_date || new Date().toISOString()),
+    orderNumber: (row.order_number ? String(row.order_number) : undefined) || snap?.orderNumber,
+    revisionNumber: revFromRow || snap?.revisionNumber || parsedRev,
+    totalAmount:
+      row.total_amount !== null && row.total_amount !== undefined
+        ? roundCurrency(row.total_amount)
+        : snap?.totalAmount,
+    paidAmount:
+      row.paid_amount !== null && row.paid_amount !== undefined
+        ? roundCurrency(row.paid_amount)
+        : snap?.paidAmount,
+    balanceAmount:
+      row.balance_amount !== null && row.balance_amount !== undefined
+        ? roundCurrency(row.balance_amount)
+        : snap?.balanceAmount,
+    paymentStatus: row.payment_status
+      ? normalizePaymentStatus(row.payment_status)
+      : snap?.paymentStatus,
+    paymentSnapshot: Array.isArray(row.payment_snapshot)
+      ? row.payment_snapshot
+      : snap?.paymentSnapshot,
+    generatedAt: String(
+      row.created_at ||
+        snap?.generatedAt ||
+        row.generated_at ||
+        row.invoice_date ||
+        new Date().toISOString()
+    ),
   };
 }
 
 function hasSnapshotChanged(latest: Invoice, order: Order): boolean {
-  if (latest.totalAmount === undefined || latest.paidAmount === undefined || !latest.paymentStatus) {
+  const summary = calculateOrderPaymentSummary(order.totalAmount, order.payments);
+
+  if (latest.totalAmount === undefined || roundCurrency(latest.totalAmount) !== summary.totalAmount) {
     return true;
   }
-  const summary = calculateOrderPaymentSummary(order.totalAmount, order.payments);
-  if (roundCurrency(latest.totalAmount) !== summary.totalAmount) return true;
-  if (roundCurrency(latest.paidAmount) !== summary.totalPaid) return true;
-  if (roundCurrency(latest.balanceAmount) !== summary.balanceDue) return true;
-  if (normalizePaymentStatus(latest.paymentStatus) !== summary.paymentStatus) return true;
+
+  // If paid/status snapshot metadata exists locally or via site_settings, compare accurately
+  if (latest.paidAmount !== undefined && roundCurrency(latest.paidAmount) !== summary.totalPaid) {
+    return true;
+  }
+  if (latest.balanceAmount !== undefined && roundCurrency(latest.balanceAmount) !== summary.balanceDue) {
+    return true;
+  }
+  if (latest.paymentStatus && normalizePaymentStatus(latest.paymentStatus) !== summary.paymentStatus) {
+    return true;
+  }
 
   const prevCount = Array.isArray(latest.paymentSnapshot) ? latest.paymentSnapshot.length : -1;
-  if (prevCount >= 0 && prevCount !== summary.payments.length) return true;
+  if (prevCount >= 0 && prevCount !== summary.payments.length) {
+    return true;
+  }
+
+  // If no detailed snapshot metadata was ever saved for a legacy DB row, compare total_amount only
+  // so opening an unchanged existing invoice does not create duplicate rows.
+  if (latest.paidAmount === undefined && latest.paymentStatus === undefined) {
+    const orderTotal = roundCurrency(order.totalAmount);
+    return roundCurrency(latest.totalAmount) !== orderTotal;
+  }
 
   return false;
 }
 
 export const invoiceService = {
   /**
-   * Synchronize all invoices and revisions from Supabase
+   * Synchronize all invoices and revisions from Supabase cleanly using `created_at`.
    */
   async syncFromSupabase(): Promise<Invoice[]> {
     if (!(await hasAuthenticatedSession())) return this.getAll();
 
     try {
-      let { data, error } = await supabase
-        .from('invoices')
-        .select('*')
-        .order('generated_at', { ascending: false });
-
-      if (error) {
-        const retry = await supabase.from('invoices').select('*');
-        data = retry.data;
-        error = retry.error;
-      }
+      const [{ data, error }, snapshotMap] = await Promise.all([
+        supabase
+          .from('invoices')
+          .select('id, order_id, invoice_number, invoice_date, total_amount, created_at')
+          .order('created_at', { ascending: false }),
+        fetchRemoteSnapshotMap(),
+      ]);
 
       if (!error && Array.isArray(data)) {
         const mapped: Invoice[] = data
-          .map(mapRowToInvoice)
+          .map((r) => mapRowToInvoice(r, snapshotMap))
           .sort((a, b) => new Date(b.generatedAt).getTime() - new Date(a.generatedAt).getTime());
         localStorage.setItem(INVOICES_KEY, JSON.stringify(mapped));
+        const maxSeq = extractMaxBaseInvoiceSeq(mapped.map((m) => m.id));
+        localStorage.setItem(INV_COUNTER_KEY, String(maxSeq));
         return mapped;
       }
+      if (error) {
+        console.warn('[invoiceService] Sync warning:', error.message);
+      }
     } catch (err) {
-      console.warn('Invoices sync error:', err);
+      console.warn('[invoiceService] Sync exception:', err);
     }
     return this.getAll();
   },
@@ -136,121 +283,191 @@ export const invoiceService = {
   },
 
   /**
-   * Preserves historical invoice snapshots and issues a new revision only when
-   * financials/payments change or no invoice exists yet for the order.
+   * Concurrency-locked, collision-safe invoice retrieval / revision creation.
+   * - Never triggers 400 on `generated_at` or unmigrated snapshot columns.
+   * - Never creates duplicate records when reopening an unchanged order.
+   * - Retries on PostgreSQL 23505 (HTTP 409) using authoritative DB sequence check.
+   * - Surfaces genuine DB failures clearly instead of silently swallowing errors.
    */
   async issueOrGetLatestInvoice(order: Order): Promise<Invoice> {
     const orderUuid = await orderService.resolveOrderUuid(order.id);
-    const summary = calculateOrderPaymentSummary(order.totalAmount, order.payments);
 
-    // Fetch existing revisions directly from Supabase if connected
-    let existingRevisions: Invoice[] = [];
-    if (isSupabaseConfigured) {
-      let { data, error } = await supabase
-        .from('invoices')
-        .select('*')
-        .eq('order_id', orderUuid)
-        .order('generated_at', { ascending: false });
+    return withInvoiceLock(orderUuid, async () => {
+      const summary = calculateOrderPaymentSummary(order.totalAmount, order.payments);
+      const snapshotMap = isSupabaseConfigured ? await fetchRemoteSnapshotMap() : getLocalSnapshotMap();
 
-      if (error) {
-        const retry = await supabase.from('invoices').select('*').eq('order_id', orderUuid);
-        data = retry.data;
-        error = retry.error;
-      }
+      const fetchOrderInvoicesFromDb = async (): Promise<Invoice[]> => {
+        if (!isSupabaseConfigured) return this.getRevisionsForOrder(orderUuid);
+        const { data, error } = await supabase
+          .from('invoices')
+          .select('id, order_id, invoice_number, invoice_date, total_amount, created_at')
+          .eq('order_id', orderUuid)
+          .order('created_at', { ascending: false });
 
-      if (!error && Array.isArray(data)) {
-        existingRevisions = data.map(mapRowToInvoice).sort((a, b) => {
-          const revDiff = (b.revisionNumber || 1) - (a.revisionNumber || 1);
-          if (revDiff !== 0) return revDiff;
-          return new Date(b.generatedAt).getTime() - new Date(a.generatedAt).getTime();
-        });
-      }
-    }
-    if (existingRevisions.length === 0) {
-      existingRevisions = this.getRevisionsForOrder(orderUuid);
-    }
-
-    const latest = existingRevisions[0];
-    if (latest && !hasSnapshotChanged(latest, order)) {
-      return latest;
-    }
-
-    const allInvoices = this.getAll();
-    const baseInvMatch = existingRevisions.find((r) => r.id)?.id?.replace(/-R\d+$/i, '');
-    const nextRevision = latest ? (latest.revisionNumber || existingRevisions.length) + 1 : 1;
-    const baseNumber = baseInvMatch || generateInvoiceNumber(allInvoices);
-    const invoiceNum = nextRevision === 1 ? baseNumber : `${baseNumber}-R${nextRevision}`;
-    const now = new Date().toISOString();
-    const uuid = generateUUID();
-
-    const invoice: Invoice = {
-      id: invoiceNum,
-      dbId: uuid,
-      orderId: orderUuid,
-      orderNumber: order.orderNumber || undefined,
-      revisionNumber: nextRevision,
-      totalAmount: summary.totalAmount,
-      paidAmount: summary.totalPaid,
-      balanceAmount: summary.balanceDue,
-      paymentStatus: summary.paymentStatus,
-      paymentSnapshot: summary.payments,
-      generatedAt: now,
-    };
-
-    if (isSupabaseConfigured) {
-      const fullInsert = {
-        id: uuid,
-        invoice_number: invoiceNum,
-        order_id: orderUuid,
-        order_number: order.orderNumber || null,
-        revision_number: nextRevision,
-        invoice_date: now.split('T')[0],
-        total_amount: summary.totalAmount,
-        paid_amount: summary.totalPaid,
-        balance_amount: summary.balanceDue,
-        payment_status: summary.paymentStatus,
-        payment_snapshot: summary.payments,
-        generated_at: now,
+        if (error) {
+          throw new Error(`Unable to verify existing invoices in Supabase: ${error.message}`);
+        }
+        return (Array.isArray(data) ? data : [])
+          .map((r) => mapRowToInvoice(r, snapshotMap))
+          .sort((a, b) => {
+            const revDiff = (b.revisionNumber || 1) - (a.revisionNumber || 1);
+            if (revDiff !== 0) return revDiff;
+            return new Date(b.generatedAt).getTime() - new Date(a.generatedAt).getTime();
+          });
       };
 
-      let { error } = await supabase.from('invoices').insert(fullInsert);
-      if (error && isMissingColumnError(error)) {
-        const retry = await supabase.from('invoices').insert({
-          id: uuid,
-          invoice_number: invoiceNum,
-          order_id: orderUuid,
-          invoice_date: now.split('T')[0],
-          total_amount: summary.totalAmount,
-          paid_amount: summary.totalPaid,
-          balance_amount: summary.balanceDue,
-          payment_status: summary.paymentStatus,
-        });
-        error = retry.error;
-
-        if (error && isMissingColumnError(error)) {
-          const minimalRetry = await supabase.from('invoices').insert({
-            id: uuid,
-            invoice_number: invoiceNum,
-            order_id: orderUuid,
-            total_amount: summary.totalAmount,
-          });
-          error = minimalRetry.error;
+      const fetchAllInvoiceNumbersFromDb = async (): Promise<string[]> => {
+        if (!isSupabaseConfigured) return this.getAll().map((i) => i.id);
+        const { data, error } = await supabase
+          .from('invoices')
+          .select('invoice_number');
+        if (error || !Array.isArray(data)) {
+          return this.getAll().map((i) => i.id);
         }
+        return data.map((r) => String(r.invoice_number || ''));
+      };
+
+      let existingRevisions = isSupabaseConfigured
+        ? await fetchOrderInvoicesFromDb()
+        : this.getRevisionsForOrder(orderUuid);
+
+      const latest = existingRevisions[0];
+      if (latest && !hasSnapshotChanged(latest, order)) {
+        return latest;
       }
 
-      if (error) {
-        console.error('Failed to persist invoice revision in Supabase:', error);
+      const now = new Date().toISOString();
+      const todayIso = now.split('T')[0];
+
+      if (!isSupabaseConfigured) {
+        const allLocal = this.getAll();
+        const baseMatch = existingRevisions.find((r) => r.id)?.id?.replace(/-R\d+$/i, '');
+        const nextRev = latest ? Math.max(...existingRevisions.map((r) => r.revisionNumber || 1)) + 1 : 1;
+        const baseSeq = extractMaxBaseInvoiceSeq(allLocal.map((i) => i.id)) + 1;
+        localStorage.setItem(INV_COUNTER_KEY, String(baseSeq));
+        const baseNumber = baseMatch || `INV-${String(baseSeq).padStart(4, '0')}`;
+        const invoiceNum = nextRev === 1 ? baseNumber : `${baseNumber}-R${nextRev}`;
+        const uuid = generateUUID();
+
+        const localInvoice: Invoice = {
+          id: invoiceNum,
+          dbId: uuid,
+          orderId: orderUuid,
+          orderNumber: order.orderNumber || undefined,
+          revisionNumber: nextRev,
+          totalAmount: summary.totalAmount,
+          paidAmount: summary.totalPaid,
+          balanceAmount: summary.balanceDue,
+          paymentStatus: summary.paymentStatus,
+          paymentSnapshot: summary.payments,
+          generatedAt: now,
+        };
+        await persistSnapshotEntry(invoiceNum, {
+          orderNumber: localInvoice.orderNumber,
+          revisionNumber: nextRev,
+          totalAmount: summary.totalAmount,
+          paidAmount: summary.totalPaid,
+          balanceAmount: summary.balanceDue,
+          paymentStatus: summary.paymentStatus,
+          paymentSnapshot: summary.payments,
+          generatedAt: now,
+        });
+        const updatedLocal = [localInvoice, ...allLocal.filter((inv) => inv.id !== invoiceNum)];
+        localStorage.setItem(INVOICES_KEY, JSON.stringify(updatedLocal));
+        await orderService.markInvoiceGenerated(orderUuid).catch(() => {});
+        return localInvoice;
       }
-    }
 
-    const updatedLocal = [invoice, ...allInvoices.filter((inv) => inv.id !== invoice.id)];
-    localStorage.setItem(INVOICES_KEY, JSON.stringify(updatedLocal));
+      // Concurrency-safe insert with bounded collision recovery (HTTP 409 / PG 23505)
+      let savedInvoice: Invoice | null = null;
+      let lastDbError: any = null;
 
-    if (!order.invoiceGenerated) {
+      for (let attempt = 0; attempt < 5; attempt++) {
+        if (attempt > 0) {
+          existingRevisions = await fetchOrderInvoicesFromDb();
+          const refreshedLatest = existingRevisions[0];
+          if (refreshedLatest && !hasSnapshotChanged(refreshedLatest, order)) {
+            savedInvoice = refreshedLatest;
+            break;
+          }
+        }
+
+        const baseInvMatch = existingRevisions.find((r) => r.id)?.id?.replace(/-R\d+$/i, '');
+        const maxRevForOrder = existingRevisions.reduce(
+          (max, r) => Math.max(max, r.revisionNumber || parseRevisionFromInvoiceNumber(r.id)),
+          0
+        );
+        const nextRevision = maxRevForOrder > 0 ? maxRevForOrder + 1 + (baseInvMatch ? attempt : 0) : 1;
+
+        let baseNumber = baseInvMatch;
+        if (!baseNumber) {
+          const allDbNumbers = await fetchAllInvoiceNumbersFromDb();
+          const nextSeq = extractMaxBaseInvoiceSeq(allDbNumbers) + 1 + attempt;
+          localStorage.setItem(INV_COUNTER_KEY, String(nextSeq));
+          baseNumber = `INV-${String(nextSeq).padStart(4, '0')}`;
+        }
+
+        const candidateInvNumber = nextRevision === 1 ? baseNumber : `${baseNumber}-R${nextRevision}`;
+        const uuid = generateUUID();
+
+        const { data: insertedRow, error } = await supabase
+          .from('invoices')
+          .insert({
+            id: uuid,
+            invoice_number: candidateInvNumber,
+            order_id: orderUuid,
+            invoice_date: todayIso,
+            total_amount: summary.totalAmount,
+          })
+          .select('id, order_id, invoice_number, invoice_date, total_amount, created_at')
+          .single();
+
+        if (!error && insertedRow) {
+          const snap: StoredSnapshot = {
+            orderNumber: order.orderNumber || undefined,
+            revisionNumber: nextRevision,
+            totalAmount: summary.totalAmount,
+            paidAmount: summary.totalPaid,
+            balanceAmount: summary.balanceDue,
+            paymentStatus: summary.paymentStatus,
+            paymentSnapshot: summary.payments,
+            generatedAt: insertedRow.created_at || now,
+          };
+          await persistSnapshotEntry(candidateInvNumber, snap);
+          savedInvoice = mapRowToInvoice(insertedRow, {
+            ...snapshotMap,
+            [candidateInvNumber]: snap,
+          });
+          lastDbError = null;
+          break;
+        }
+
+        lastDbError = error;
+        if (isUniqueConflictError(error)) {
+          console.warn(`[invoiceService] Invoice number ${candidateInvNumber} conflicted (409), retrying with next sequence...`);
+          continue;
+        }
+
+        // Non-conflict error (RLS permission, FK failure, network, etc.) — surface explicitly
+        break;
+      }
+
+      if (lastDbError && !savedInvoice) {
+        console.error('[invoiceService] Failed to persist invoice revision in Supabase:', lastDbError);
+        throw new Error(`Failed to save invoice record in Supabase: ${lastDbError.message}`);
+      }
+
+      if (!savedInvoice) {
+        throw new Error('Could not generate a unique invoice number after multiple attempts. Please retry.');
+      }
+
+      const allLocal = this.getAll();
+      const updatedLocal = [savedInvoice, ...allLocal.filter((inv) => inv.id !== savedInvoice!.id)];
+      localStorage.setItem(INVOICES_KEY, JSON.stringify(updatedLocal));
+
       await orderService.markInvoiceGenerated(orderUuid).catch(() => {});
-    }
-
-    return invoice;
+      return savedInvoice;
+    });
   },
 
   async create(orderId: string): Promise<Invoice> {

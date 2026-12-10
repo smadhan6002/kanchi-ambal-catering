@@ -12,8 +12,8 @@ export interface CartItem extends MenuItem {
 export interface FoodQuantity {
   dishId: string;
   dishName: string; // canonical English name (snapshot)
-  quantity: number; // in kg
-  unit: 'kg';
+  quantity: number;
+  unit: string;
 }
 
 interface CartContextType {
@@ -34,10 +34,10 @@ interface CartContextType {
   setIsCartDrawerOpen: (isOpen: boolean) => void;
   isRiceSuggestionOpen: boolean;
   setIsRiceSuggestionOpen: (isOpen: boolean) => void;
-  // Food quantity (kg) management
+  // Food quantity management
   foodQuantities: FoodQuantity[];
   addFoodQuantity: (q: FoodQuantity) => void;
-  updateFoodQuantity: (dishId: string, quantity: number) => void;
+  updateFoodQuantity: (dishId: string, quantity: number, unit?: string) => void;
   removeFoodQuantity: (dishId: string) => void;
 }
 
@@ -151,15 +151,19 @@ export function CartProvider({ children }: { children: ReactNode }) {
     setFoodQuantities((prev) => {
       const exists = prev.find((fq) => fq.dishId === q.dishId);
       if (exists) {
-        return prev.map((fq) => fq.dishId === q.dishId ? { ...fq, quantity: q.quantity } : fq);
+        return prev.map((fq) =>
+          fq.dishId === q.dishId ? { ...fq, quantity: q.quantity, unit: q.unit } : fq
+        );
       }
       return [...prev, q];
     });
   }, []);
 
-  const updateFoodQuantity = useCallback((dishId: string, quantity: number) => {
+  const updateFoodQuantity = useCallback((dishId: string, quantity: number, unit?: string) => {
     setFoodQuantities((prev) =>
-      prev.map((fq) => fq.dishId === dishId ? { ...fq, quantity } : fq)
+      prev.map((fq) =>
+        fq.dishId === dishId ? { ...fq, quantity, unit: unit || fq.unit } : fq
+      )
     );
   }, []);
 

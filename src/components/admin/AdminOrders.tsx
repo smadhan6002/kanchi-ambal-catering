@@ -43,8 +43,14 @@ import {
 import { AdminAddOrderModal } from './AdminAddOrderModal';
 import { KitchenOrderSheetModal } from './KitchenOrderSheetModal';
 import { useLanguage } from '../../context/LanguageContext';
-import type { Order, OrderStatus, OrderPayment, PaymentMethod, OrderSource } from '../../types/admin';
-import { ta } from '../../locales/ta';
+import type { Order, OrderItem, OrderStatus, OrderPayment, PaymentMethod, OrderSource } from '../../types/admin';
+import { MEASUREMENT_UNITS, normalizeUnitId } from '../../data/units';
+import {
+  getLocalizedDishName,
+  getLocalizedCategoryName,
+  localizeOrderItemNotes,
+  resolveDishCategoryId,
+} from '../../utils/foodLocalization';
 
 const ORDER_STATUSES: OrderStatus[] = [
   'Pending', 'Confirmed', 'In Preparation', 'Ready', 'Completed', 'Cancelled',
@@ -106,17 +112,70 @@ interface OrderFormSnapshot {
   status: OrderStatus;
   notes: string;
   adminNotes: string;
+  cateringLocation: string;
+  eventAddress: string;
+  city: string;
+  pinCode: string;
+  landmark: string;
+  eventType: string;
+  itemsSignature: string;
 }
 
 const normalizeFormText = (value?: string | null): string =>
   (value ?? '').replace(/\r\n/g, '\n').trim();
 
-const createOrderSnapshot = (ord: Order): OrderFormSnapshot => ({
-  totalAmount: roundCurrency(ord.totalAmount),
-  status: ord.status,
-  notes: normalizeFormText(ord.notes),
-  adminNotes: normalizeFormText(ord.adminNotes),
-});
+function buildInitialEditableItems(ord: Order): OrderItem[] {
+  return (ord.items || []).map((item) => {
+    const matchedFq = ord.foodQuantities?.find(
+      (fq) => (item.dishId && fq.dishId === item.dishId) || fq.dishName === item.dishName
+    );
+    const effectiveQty =
+      item.quantity !== undefined && item.quantity !== null && Number(item.quantity) > 0
+        ? Number(item.quantity)
+        : matchedFq?.quantity && matchedFq.quantity > 0
+        ? Number(matchedFq.quantity)
+        : undefined;
+    const effectiveUnit = item.unit || matchedFq?.unit || undefined;
+    return {
+      ...item,
+      categoryId: resolveDishCategoryId(item.dishId, item.dishName, item.categoryId),
+      quantity: effectiveQty,
+      unit: effectiveUnit,
+    };
+  });
+}
+
+function buildItemsSignature(items: OrderItem[], qtyDrafts?: Record<number, string>): string {
+  return JSON.stringify(
+    items.map((it, idx) => ({
+      dishId: it.dishId,
+      dishName: it.dishName,
+      qty: qtyDrafts ? (qtyDrafts[idx] ?? '').trim() : (it.quantity ?? ''),
+      unit: normalizeUnitId(it.unit || ''),
+    }))
+  );
+}
+
+const createOrderSnapshot = (ord: Order): OrderFormSnapshot => {
+  const initialItems = buildInitialEditableItems(ord);
+  const draftMap: Record<number, string> = {};
+  initialItems.forEach((it, idx) => {
+    draftMap[idx] = it.quantity !== undefined && it.quantity !== null ? String(it.quantity) : '';
+  });
+  return {
+    totalAmount: roundCurrency(ord.totalAmount),
+    status: ord.status,
+    notes: normalizeFormText(ord.notes),
+    adminNotes: normalizeFormText(ord.adminNotes),
+    cateringLocation: normalizeFormText(ord.cateringLocation),
+    eventAddress: normalizeFormText(ord.eventAddress),
+    city: normalizeFormText(ord.city),
+    pinCode: normalizeFormText(ord.pinCode),
+    landmark: normalizeFormText(ord.landmark),
+    eventType: normalizeFormText(ord.eventType),
+    itemsSignature: buildItemsSignature(initialItems, draftMap),
+  };
+};
 
 const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose, onUpdated, onOpenKitchenSheet }) => {
   const { lang } = useLanguage();
@@ -133,6 +192,28 @@ const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose,
   const [notes, setNotes] = useState(initialOrder.notes || '');
   const [adminNotes, setAdminNotes] = useState(initialOrder.adminNotes || '');
   const [status, setStatus] = useState<OrderStatus>(initialOrder.status);
+  const [cateringLocation, setCateringLocation] = useState(initialOrder.cateringLocation || '');
+  const [eventAddress, setEventAddress] = useState(
+    initialOrder.eventAddress && initialOrder.eventAddress.toLowerCase() !== 'not specified'
+      ? initialOrder.eventAddress
+      : ''
+  );
+  const [city, setCity] = useState(initialOrder.city || '');
+  const [pinCode, setPinCode] = useState(initialOrder.pinCode || '');
+  const [landmark, setLandmark] = useState(initialOrder.landmark || '');
+  const [eventType, setEventType] = useState(initialOrder.eventType || '');
+  const [editableItems, setEditableItems] = useState<OrderItem[]>(() =>
+    buildInitialEditableItems(initialOrder)
+  );
+  const [qtyDrafts, setQtyDrafts] = useState<Record<number, string>>(() => {
+    const initial = buildInitialEditableItems(initialOrder);
+    const map: Record<number, string> = {};
+    initial.forEach((it, idx) => {
+      map[idx] = it.quantity !== undefined && it.quantity !== null ? String(it.quantity) : '';
+    });
+    return map;
+  });
+  const [itemErrors, setItemErrors] = useState<Record<number, string>>({});
   const [payError, setPayError] = useState('');
   const [saveError, setSaveError] = useState('');
   const [saveSuccess, setSaveSuccess] = useState('');
@@ -210,7 +291,14 @@ const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose,
     total !== savedSnapshot.totalAmount ||
     status !== savedSnapshot.status ||
     normalizeFormText(notes) !== savedSnapshot.notes ||
-    normalizeFormText(adminNotes) !== savedSnapshot.adminNotes;
+    normalizeFormText(adminNotes) !== savedSnapshot.adminNotes ||
+    normalizeFormText(cateringLocation) !== savedSnapshot.cateringLocation ||
+    normalizeFormText(eventAddress) !== savedSnapshot.eventAddress ||
+    normalizeFormText(city) !== savedSnapshot.city ||
+    normalizeFormText(pinCode) !== savedSnapshot.pinCode ||
+    normalizeFormText(landmark) !== savedSnapshot.landmark ||
+    normalizeFormText(eventType) !== savedSnapshot.eventType ||
+    buildItemsSignature(editableItems, qtyDrafts) !== savedSnapshot.itemsSignature;
 
   function openAddPaymentModal(mode: 'standard' | 'partial_status' | 'full_confirm' = 'standard') {
     if (loadingPayments || paymentsLoadError) {
@@ -413,6 +501,41 @@ const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose,
       return;
     }
 
+    // Validate all item-wise quantities (manual numeric entry; blank = Not specified)
+    const nextItemErrs: Record<number, string> = {};
+    const validatedItems: OrderItem[] = editableItems.map((it, idx) => {
+      const raw = (qtyDrafts[idx] ?? '').trim();
+      if (raw === '') {
+        return {
+          ...it,
+          quantity: undefined,
+        };
+      }
+      const parsed = Number(raw);
+      if (!Number.isFinite(parsed) || parsed <= 0) {
+        nextItemErrs[idx] = isTa
+          ? 'அளவு 0-ஐ விட அதிகமாக இருக்க வேண்டும் (அல்லது காலியாக விடவும்).'
+          : 'Quantity must be greater than 0 (or leave blank if not specified).';
+        return it;
+      }
+      return {
+        ...it,
+        quantity: Math.round(parsed * 1000) / 1000,
+        unit: it.unit || 'Pieces',
+      };
+    });
+
+    if (Object.keys(nextItemErrs).length > 0) {
+      setItemErrors(nextItemErrs);
+      const errMsg = isTa
+        ? 'உணவு அளவுகளில் உள்ள பிழைகளை சரிசெய்யவும்.'
+        : 'Please fix invalid food item quantities before saving.';
+      setSaveError(errMsg);
+      showToast(errMsg);
+      return;
+    }
+    setItemErrors({});
+
     setSaving(true);
     try {
       const updated = await orderService.updateOrderTotalAndDetails(order.id, {
@@ -420,16 +543,42 @@ const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose,
         status,
         notes,
         adminNotes,
+        items: validatedItems,
+        cateringLocation,
+        eventAddress,
+        city,
+        pinCode,
+        landmark,
+        eventType,
       });
 
       const normalizedNotes = updated.notes || '';
       const normalizedAdminNotes = updated.adminNotes || '';
+      const syncedItems = buildInitialEditableItems(updated);
+      const syncedDrafts: Record<number, string> = {};
+      syncedItems.forEach((it, idx) => {
+        syncedDrafts[idx] =
+          it.quantity !== undefined && it.quantity !== null ? String(it.quantity) : '';
+      });
+
       setOrder(updated);
       setTotalAmt(updated.totalAmount > 0 ? String(updated.totalAmount) : '');
       setPayments(updated.payments || payments);
       setStatus(updated.status);
       setNotes(normalizedNotes);
       setAdminNotes(normalizedAdminNotes);
+      setCateringLocation(updated.cateringLocation || '');
+      setEventAddress(
+        updated.eventAddress && updated.eventAddress.toLowerCase() !== 'not specified'
+          ? updated.eventAddress
+          : ''
+      );
+      setCity(updated.city || '');
+      setPinCode(updated.pinCode || '');
+      setLandmark(updated.landmark || '');
+      setEventType(updated.eventType || '');
+      setEditableItems(syncedItems);
+      setQtyDrafts(syncedDrafts);
       setSavedSnapshot(createOrderSnapshot(updated));
 
       const successMsg = isTa
@@ -467,12 +616,30 @@ const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose,
       // Query authoritative fresh order & payments from Supabase before generating PDF
       const { order: verifiedOrder } = await orderService.getFreshOrderWithPayments(order.id);
       setPaymentsLoadError('');
+      const syncedItems = buildInitialEditableItems(verifiedOrder);
+      const syncedDrafts: Record<number, string> = {};
+      syncedItems.forEach((it, idx) => {
+        syncedDrafts[idx] =
+          it.quantity !== undefined && it.quantity !== null ? String(it.quantity) : '';
+      });
       setOrder(verifiedOrder);
       setPayments(verifiedOrder.payments || []);
       setTotalAmt(verifiedOrder.totalAmount > 0 ? String(verifiedOrder.totalAmount) : '');
       setStatus(verifiedOrder.status);
       setNotes(verifiedOrder.notes || '');
       setAdminNotes(verifiedOrder.adminNotes || '');
+      setCateringLocation(verifiedOrder.cateringLocation || '');
+      setEventAddress(
+        verifiedOrder.eventAddress && verifiedOrder.eventAddress.toLowerCase() !== 'not specified'
+          ? verifiedOrder.eventAddress
+          : ''
+      );
+      setCity(verifiedOrder.city || '');
+      setPinCode(verifiedOrder.pinCode || '');
+      setLandmark(verifiedOrder.landmark || '');
+      setEventType(verifiedOrder.eventType || '');
+      setEditableItems(syncedItems);
+      setQtyDrafts(syncedDrafts);
       setSavedSnapshot(createOrderSnapshot(verifiedOrder));
 
       const inv = await invoiceService.issueOrGetLatestInvoice(verifiedOrder);
@@ -558,41 +725,123 @@ const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose,
           </div>
 
           <div className="p-6 space-y-6 max-h-[82vh] overflow-y-auto">
-            {/* Customer Info */}
-            <div className="grid grid-cols-2 gap-4 text-sm bg-slate-50/70 p-4 rounded-xl border border-slate-100">
-              <div>
-                <p className="text-slate-500 text-xs mb-0.5">Customer Name</p>
-                <p className="font-semibold text-slate-900">{order.customerName}</p>
-              </div>
-              <div>
-                <p className="text-slate-500 text-xs mb-0.5">Mobile Number</p>
-                <p className="font-semibold text-slate-900">{order.mobile}</p>
-                {order.alternativeMobile && (
-                  <p className="text-xs text-slate-400">Alt: {order.alternativeMobile}</p>
-                )}
-              </div>
-              <div>
-                <p className="text-slate-500 text-xs mb-0.5">Order Source</p>
-                <p className="font-semibold text-slate-900">{order.orderSource || 'Website'}</p>
-              </div>
-              <div>
-                <p className="text-slate-500 text-xs mb-0.5">Delivery Date & Time</p>
-                <p className="font-semibold text-slate-900">
-                  {formatDate(order.orderDate)} {order.deliveryTime ? `• ${order.deliveryTime}` : ''}
-                </p>
-              </div>
-              {order.eventAddress && (
-                <div className="col-span-2">
-                  <p className="text-slate-500 text-xs mb-0.5">Delivery Address</p>
-                  <p className="font-semibold text-slate-900">{order.eventAddress}</p>
-                </div>
-              )}
-              {order.guestCount && (
+            {/* Customer & Catering Function Location Info */}
+            <div className="bg-slate-50/70 p-4 rounded-xl border border-slate-100 space-y-3 text-sm">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                 <div>
-                  <p className="text-slate-500 text-xs mb-0.5">Number of Guests</p>
-                  <p className="font-semibold text-slate-900">{order.guestCount} guests</p>
+                  <p className="text-slate-500 text-xs mb-0.5">{isTa ? 'வாடிக்கையாளர் பெயர்' : 'Customer Name'}</p>
+                  <p className="font-semibold text-slate-900">{order.customerName}</p>
                 </div>
-              )}
+                <div>
+                  <p className="text-slate-500 text-xs mb-0.5">{isTa ? 'கைப்பேசி எண்' : 'Mobile Number'}</p>
+                  <p className="font-semibold text-slate-900">{order.mobile}</p>
+                  {order.alternativeMobile && (
+                    <p className="text-xs text-slate-400">Alt: {order.alternativeMobile}</p>
+                  )}
+                </div>
+                <div>
+                  <p className="text-slate-500 text-xs mb-0.5">{isTa ? 'ஆர்டர் மூலம்' : 'Order Source'}</p>
+                  <p className="font-semibold text-slate-900">{order.orderSource || 'Website'}</p>
+                </div>
+                <div>
+                  <p className="text-slate-500 text-xs mb-0.5">{isTa ? 'நிகழ்வு தேதி & நேரம்' : 'Function Date & Time'}</p>
+                  <p className="font-semibold text-slate-900">
+                    {formatDate(order.orderDate)} {order.deliveryTime ? `• ${order.deliveryTime}` : ''}
+                  </p>
+                </div>
+                {order.guestCount !== null && order.guestCount !== undefined && order.guestCount > 0 && (
+                  <div>
+                    <p className="text-slate-500 text-xs mb-0.5">{isTa ? 'விருந்தினர் எண்ணிக்கை' : 'Number of Guests'}</p>
+                    <p className="font-semibold text-slate-900">
+                      {order.guestCount} {isTa ? 'விருந்தினர்கள்' : 'guests'}
+                    </p>
+                  </div>
+                )}
+                <div>
+                  <label className="block text-slate-600 text-xs font-medium mb-1">
+                    {isTa ? 'நிகழ்வு வகை' : 'Event Type'}
+                  </label>
+                  <input
+                    type="text"
+                    value={eventType}
+                    onChange={(e) => setEventType(e.target.value)}
+                    placeholder={isTa ? 'எ.கா. திருமணம், பிறந்தநாள்' : 'e.g. Wedding, Birthday'}
+                    className="w-full px-2.5 py-1.5 text-xs sm:text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/30 focus:border-primary"
+                  />
+                </div>
+              </div>
+
+              {/* Editable Catering Location & Function Address */}
+              <div className="pt-2.5 border-t border-slate-200/80 space-y-2.5">
+                <p className="text-[11px] font-bold text-primary uppercase tracking-wider">
+                  {isTa ? 'கேட்டரிங் நடைபெறும் இடம் & நிகழ்ச்சி முகவரி' : 'Catering Location & Function Address'}
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="block text-xs text-slate-600 font-medium mb-1">
+                      {isTa ? 'மண்டபம் / இடத்தின் பெயர்' : 'Catering Location / Venue Name'}
+                    </label>
+                    <input
+                      type="text"
+                      value={cateringLocation}
+                      onChange={(e) => setCateringLocation(e.target.value)}
+                      placeholder={isTa ? 'எ.கா. ஸ்ரீ காமாட்சி திருமண மண்டபம்' : 'e.g. Sri Kamakshi Amman Mandapam'}
+                      className="w-full px-2.5 py-1.5 text-xs sm:text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/30 focus:border-primary"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs text-slate-600 font-medium mb-1">
+                      {isTa ? 'நிகழ்ச்சி நடைபெறும் முகவரி' : 'Catering Address'}
+                    </label>
+                    <input
+                      type="text"
+                      value={eventAddress}
+                      onChange={(e) => setEventAddress(e.target.value)}
+                      placeholder={isTa ? 'கதவு எண், தெரு, பகுதி' : 'Door No., Street, Area'}
+                      className="w-full px-2.5 py-1.5 text-xs sm:text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/30 focus:border-primary"
+                    />
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  <div>
+                    <label className="block text-xs text-slate-600 font-medium mb-1">
+                      {isTa ? 'நகரம் / ஊர்' : 'City'}
+                    </label>
+                    <input
+                      type="text"
+                      value={city}
+                      onChange={(e) => setCity(e.target.value)}
+                      placeholder={isTa ? 'எ.கா. காஞ்சிபுரம்' : 'e.g. Kanchipuram'}
+                      className="w-full px-2.5 py-1.5 text-xs sm:text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/30 focus:border-primary"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs text-slate-600 font-medium mb-1">
+                      {isTa ? 'அஞ்சல் குறியீடு (PIN)' : 'PIN Code'}
+                    </label>
+                    <input
+                      type="text"
+                      value={pinCode}
+                      onChange={(e) => setPinCode(e.target.value)}
+                      maxLength={10}
+                      placeholder="631501"
+                      className="w-full px-2.5 py-1.5 text-xs sm:text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/30 focus:border-primary"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs text-slate-600 font-medium mb-1">
+                      {isTa ? 'அடையாளம் (Landmark)' : 'Landmark'}
+                    </label>
+                    <input
+                      type="text"
+                      value={landmark}
+                      onChange={(e) => setLandmark(e.target.value)}
+                      placeholder={isTa ? 'அருகிலுள்ள அடையாளம்' : 'Nearby landmark'}
+                      className="w-full px-2.5 py-1.5 text-xs sm:text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/30 focus:border-primary"
+                    />
+                  </div>
+                </div>
+              </div>
             </div>
 
             {/* Kitchen Preparation Sheet Status Block */}
@@ -632,64 +881,145 @@ const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose,
               );
             })()}
 
-            {/* Selected Dishes & Flexible Quantities */}
-            <div className="bg-slate-50 rounded-xl p-4 border border-slate-100 space-y-2">
-              <h4 className="text-xs font-bold text-primary uppercase tracking-wider mb-2">
-                Selected Dishes & Measurement Units ({order.items.length})
-              </h4>
+            {/* Selected Dishes & Manual Item-Wise Quantity Management */}
+            <div className="bg-slate-50 rounded-xl p-4 border border-slate-100 space-y-2.5">
+              <div className="flex items-center justify-between flex-wrap gap-2">
+                <h4 className="text-xs font-bold text-primary uppercase tracking-wider">
+                  {isTa
+                    ? `ஆர்டர் செய்யப்பட்ட உணவுகள் & அளவுகள் (${editableItems.length})`
+                    : `Ordered Food Items & Item-Wise Quantities (${editableItems.length})`}
+                </h4>
+                <span className="text-[11px] text-slate-500">
+                  {isTa
+                    ? 'அளவை உள்ளிடவும் அல்லது குறிப்பிடப்படவில்லை எனில் காலியாக விடவும்'
+                    : 'Enter manual quantities & units (leave blank if Not specified)'}
+                </span>
+              </div>
               <div className="space-y-2">
-                {order.items.map((item, i) => {
-                  const tamilName =
-                    ta.dishTranslationsByEnglishName?.[item.dishName] ||
-                    (item.dishId && (ta.dishes as Record<string, string>)[item.dishId]);
-
-                  // Look up quantity and unit
-                  const matchedFq = order.foodQuantities?.find(
-                    (fq) => fq.dishId === item.dishId || fq.dishName === item.dishName
+                {editableItems.map((item, i) => {
+                  const primaryDishName = getLocalizedDishName(
+                    item.dishId,
+                    item.dishName,
+                    lang,
+                    item.dishNameTa
                   );
-                  const qty = item.quantity ?? matchedFq?.quantity;
-                  const unit = item.unit ?? matchedFq?.unit;
-                  const itemNote = item.notes ?? matchedFq?.note;
+                  const secondaryDishName = getLocalizedDishName(
+                    item.dishId,
+                    item.dishName,
+                    isTa ? 'en' : 'ta',
+                    item.dishNameTa
+                  );
+                  const categoryLabel = getLocalizedCategoryName(
+                    resolveDishCategoryId(item.dishId, item.dishName, item.categoryId),
+                    lang
+                  );
+                  const localizedNote = localizeOrderItemNotes(item.notes, lang);
+                  const draftVal = qtyDrafts[i] ?? '';
+                  const currentUnitVal = normalizeUnitId(item.unit || 'Pieces');
+                  const rowErr = itemErrors[i];
 
                   return (
                     <div
-                      key={i}
-                      className="flex items-center justify-between text-sm bg-white p-3 rounded-xl border border-slate-100 shadow-xs"
+                      key={`${item.dishId}-${i}`}
+                      className={`bg-white p-3 rounded-xl border shadow-xs space-y-1.5 ${
+                        rowErr ? 'border-red-300 bg-red-50/20' : 'border-slate-100'
+                      }`}
                     >
-                      <div>
-                        <div className="flex items-center gap-1.5">
-                          <span className="text-primary font-bold mr-1">{i + 1}.</span>
-                          <span className="font-semibold text-slate-900">{item.dishName}</span>
-                          {tamilName && (
-                            <span className="text-xs text-slate-500 font-normal">
-                              ({tamilName})
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-sm">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="text-primary font-bold">{i + 1}.</span>
+                            <span className="font-semibold text-slate-900">{primaryDishName}</span>
+                            {secondaryDishName && secondaryDishName !== primaryDishName && (
+                              <span className="text-xs text-slate-500 font-normal">
+                                ({secondaryDishName})
+                              </span>
+                            )}
+                            <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 border border-slate-200">
+                              {categoryLabel}
                             </span>
+                          </div>
+                          {localizedNote && (
+                            <div className="mt-1 ml-5">
+                              {localizedNote.toLowerCase().includes('normal meal') ||
+                              localizedNote.includes('சாதாரண சாப்பாடு') ? (
+                                <span className="inline-flex items-center gap-1 text-[11px] font-bold text-orange-800 bg-orange-50 px-2.5 py-1 rounded-md border border-orange-200">
+                                  🍛 {localizedNote}
+                                </span>
+                              ) : localizedNote.includes('Includes:') ||
+                                localizedNote.includes('உள்ளடக்கியவை:') ||
+                                localizedNote.toLowerCase().includes('custom') ? (
+                                <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-800 bg-emerald-50 px-2 py-0.5 rounded-md border border-emerald-200">
+                                  🌿 {localizedNote}
+                                </span>
+                              ) : (
+                                <p className="text-[11px] text-slate-500 italic">
+                                  {localizedNote}
+                                </p>
+                              )}
+                            </div>
                           )}
                         </div>
-                        {itemNote && (
-                          <div className="mt-1 ml-5">
-                            {itemNote.toLowerCase().includes('normal meals') ? (
-                              <span className="inline-flex items-center gap-1 text-[11px] font-bold text-orange-800 bg-orange-50 px-2.5 py-1 rounded-md border border-orange-200">
-                                🍛 {itemNote}
-                              </span>
-                            ) : itemNote.toLowerCase().includes('custom') ? (
-                              <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-800 bg-emerald-50 px-2 py-0.5 rounded-md border border-emerald-200">
-                                🌿 {itemNote}
-                              </span>
-                            ) : (
-                              <p className="text-[11px] text-slate-500 italic">
-                                Note: {itemNote}
-                              </p>
-                            )}
-                          </div>
-                        )}
-                      </div>
 
-                      {qty !== undefined && qty !== null && (
-                        <span className="font-bold text-slate-900 bg-blue-50 text-blue-950 px-2.5 py-1 rounded-lg text-xs border border-blue-200/60 whitespace-nowrap">
-                          {qty} {unit || 'Units'}
-                        </span>
-                      )}
+                        {/* Manual quantity input + Unit selector (no +/- stepper buttons) */}
+                        <div className="flex items-center gap-2 flex-shrink-0">
+                          <input
+                            type="number"
+                            min="0.001"
+                            step="any"
+                            value={draftVal}
+                            onChange={(e) => {
+                              const nextVal = e.target.value;
+                              setQtyDrafts((prev) => ({ ...prev, [i]: nextVal }));
+                              setItemErrors((prev) => {
+                                const cp = { ...prev };
+                                delete cp[i];
+                                return cp;
+                              });
+                              const parsed = parseFloat(nextVal);
+                              setEditableItems((prev) =>
+                                prev.map((it, idx) =>
+                                  idx === i
+                                    ? {
+                                        ...it,
+                                        quantity:
+                                          nextVal.trim() === ''
+                                            ? undefined
+                                            : Number.isFinite(parsed)
+                                            ? parsed
+                                            : it.quantity,
+                                        unit: it.unit || currentUnitVal,
+                                      }
+                                    : it
+                                )
+                              );
+                            }}
+                            placeholder={isTa ? 'குறிப்பிடப்படவில்லை' : 'Not specified'}
+                            aria-label={`${primaryDishName} ${isTa ? 'அளவு' : 'Quantity'}`}
+                            className="w-28 px-2.5 py-1.5 text-xs sm:text-sm font-semibold text-slate-900 bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:ring-2 focus:ring-primary/30 focus:border-primary"
+                          />
+                          <select
+                            value={item.unit ? normalizeUnitId(item.unit) : currentUnitVal}
+                            onChange={(e) => {
+                              const nextUnit = e.target.value;
+                              setEditableItems((prev) =>
+                                prev.map((it, idx) =>
+                                  idx === i ? { ...it, unit: nextUnit } : it
+                                )
+                              );
+                            }}
+                            aria-label={`${primaryDishName} ${isTa ? 'அலகு' : 'Unit'}`}
+                            className="px-2.5 py-1.5 text-xs sm:text-sm font-medium bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:ring-2 focus:ring-primary/30 focus:border-primary cursor-pointer"
+                          >
+                            {MEASUREMENT_UNITS.map((u) => (
+                              <option key={u.id} value={u.id}>
+                                {isTa ? u.shortTa : u.shortEn}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      </div>
+                      {rowErr && <p className="text-xs text-red-600 font-medium pl-5">{rowErr}</p>}
                     </div>
                   );
                 })}

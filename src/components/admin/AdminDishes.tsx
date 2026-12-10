@@ -19,6 +19,7 @@ import { dishService, type UnifiedDish } from '../../services/dishService';
 import { storageService } from '../../services/storageService';
 import { MEASUREMENT_UNITS } from '../../data/units';
 import { useLanguage } from '../../context/LanguageContext';
+import { getLocalizedCategoryName, getLocalizedDishName } from '../../utils/foodLocalization';
 import { AdminBananaLeafConfigModal } from './AdminBananaLeafConfigModal';
 
 const MAX_IMAGE_SIZE = 2 * 1024 * 1024; // 2MB limit for base64 storage
@@ -54,6 +55,8 @@ interface DishFormData {
   id?: string;
   name: string;
   nameTa: string;
+  descriptionEn: string;
+  descriptionTa: string;
   categoryId: string;
   imagePreview: string;
   imageFile: File | null;
@@ -65,6 +68,8 @@ interface DishFormData {
 const emptyForm = (): DishFormData => ({
   name: '',
   nameTa: '',
+  descriptionEn: '',
+  descriptionTa: '',
   categoryId: staticCategories[0]?.id ?? '',
   imagePreview: '',
   imageFile: null,
@@ -129,6 +134,8 @@ export const AdminDishes: React.FC = () => {
       id: dish.id,
       name: dish.name,
       nameTa: dish.nameTa || getDishNameTa(dish.id, dish.name),
+      descriptionEn: dish.descriptionEn || '',
+      descriptionTa: dish.descriptionTa || '',
       categoryId: dish.categoryId,
       imagePreview: dish.image,
       imageFile: null,
@@ -171,12 +178,32 @@ export const AdminDishes: React.FC = () => {
       setFormError(isTa ? 'உணவின் ஆங்கிலப் பெயர் அவசியம்.' : 'Dish English name is required.');
       return;
     }
+    if (!editingDish && !form.nameTa.trim()) {
+      setFormError(isTa ? 'உணவின் தமிழ் பெயர் அவசியம்.' : 'Dish Tamil name is required.');
+      return;
+    }
     if (!form.categoryId) {
       setFormError(isTa ? 'தயவுசெய்து ஒரு உணவுப் பிரிவைத் தேர்ந்தெடுக்கவும்.' : 'Please select a category.');
       return;
     }
     if (!form.imagePreview) {
       setFormError(isTa ? 'தயவுசெய்து உணவுப் புகைப்படத்தை பதிவேற்றவும்.' : 'Please upload or provide a dish image.');
+      return;
+    }
+
+    // Duplicate prevention across EN/TA
+    const duplicate = dishes.find(
+      (d) =>
+        d.id !== editingDish?.id &&
+        (d.name.trim().toLowerCase() === form.name.trim().toLowerCase() ||
+          (form.nameTa.trim() && d.nameTa.trim().toLowerCase() === form.nameTa.trim().toLowerCase()))
+    );
+    if (duplicate) {
+      setFormError(
+        isTa
+          ? `"${duplicate.nameTa || duplicate.name}" ஏற்கனவே மெனுவில் உள்ளது.`
+          : `Dish "${duplicate.name}" already exists in the menu.`
+      );
       return;
     }
 
@@ -195,6 +222,8 @@ export const AdminDishes: React.FC = () => {
         await dishService.updateDish(editingDish.id, {
           name: form.name.trim(),
           nameTa: form.nameTa.trim() || undefined,
+          descriptionEn: form.descriptionEn.trim() || undefined,
+          descriptionTa: form.descriptionTa.trim() || undefined,
           categoryId: form.categoryId,
           image: finalImageUrl,
           defaultUnit: form.defaultUnit,
@@ -205,7 +234,9 @@ export const AdminDishes: React.FC = () => {
         // Add new custom dish
         await dishService.add({
           name: form.name.trim(),
-          nameTa: form.nameTa.trim() || undefined,
+          nameTa: form.nameTa.trim(),
+          descriptionEn: form.descriptionEn.trim() || undefined,
+          descriptionTa: form.descriptionTa.trim() || undefined,
           categoryId: form.categoryId,
           image: finalImageUrl,
           defaultUnit: form.defaultUnit,
@@ -519,16 +550,24 @@ export const AdminDishes: React.FC = () => {
                       <div>
                         <div className="flex items-start justify-between gap-2">
                           <h3 className="font-bold text-slate-900 text-sm leading-snug">
-                            {dish.name}
+                            {isTa
+                              ? taName || getLocalizedDishName(dish.id, dish.name, 'ta')
+                              : dish.name}
                           </h3>
                         </div>
-                        {taName && (
-                          <p className="text-xs font-semibold text-primary mt-0.5 font-tamil">
-                            {taName}
+                        {isTa ? (
+                          <p className="text-[11px] font-medium text-slate-500 mt-0.5">
+                            {dish.name}
                           </p>
+                        ) : (
+                          taName && (
+                            <p className="text-xs font-semibold text-primary mt-0.5 font-tamil">
+                              {taName}
+                            </p>
+                          )
                         )}
                         <p className="text-[11px] text-slate-500 mt-1 font-medium flex items-center gap-1">
-                          <span>{dish.categoryName}</span>
+                          <span>{getLocalizedCategoryName(dish.categoryId, lang, dish.categoryName)}</span>
                           <span>•</span>
                           <span className="font-mono text-[10px] text-slate-400">{dish.id}</span>
                         </p>
@@ -635,12 +674,21 @@ export const AdminDishes: React.FC = () => {
                   return (
                     <tr key={dish.id} className="hover:bg-slate-50/80 transition-colors">
                       <td className="px-4 py-3">
-                        <p className="font-bold text-slate-900">{dish.name}</p>
-                        {taName && taName !== dish.name && (
-                          <p className="text-xs text-primary font-tamil">{taName}</p>
+                        <p className="font-bold text-slate-900">
+                          {isTa ? taName : dish.name}
+                        </p>
+                        {isTa ? (
+                          <p className="text-xs text-slate-500">{dish.name}</p>
+                        ) : (
+                          taName &&
+                          taName !== dish.name && (
+                            <p className="text-xs text-primary font-tamil">{taName}</p>
+                          )
                         )}
                       </td>
-                      <td className="px-4 py-3 text-slate-600 text-xs">{dish.categoryName}</td>
+                      <td className="px-4 py-3 text-slate-600 text-xs">
+                        {getLocalizedCategoryName(dish.categoryId, lang, dish.categoryName)}
+                      </td>
                       <td className="px-4 py-3">
                         <span className="font-bold text-xs bg-blue-50 text-blue-900 border border-blue-200 px-2.5 py-1 rounded-md">
                           {dish.defaultUnit}
@@ -720,7 +768,8 @@ export const AdminDishes: React.FC = () => {
               {/* Tamil Name */}
               <div>
                 <label className="block font-semibold text-slate-800 mb-1">
-                  {isTa ? 'உணவின் பெயர் (தமிழில்)' : 'Tamil Display Name (தமிழில்)'}
+                  {isTa ? 'உணவின் பெயர் (தமிழில்)' : 'Dish Name (Tamil)'}{' '}
+                  {!editingDish && <span className="text-red-500">*</span>}
                 </label>
                 <input
                   type="text"
@@ -732,6 +781,34 @@ export const AdminDishes: React.FC = () => {
                 <p className="text-[11px] text-slate-500 mt-1">
                   {isTa ? 'வாடிக்கையாளர் இணையதளத்தில் தமிழ் மொழியைத் தேர்ந்தெடுக்கும் போது காட்டப்படும்.' : 'Displayed when customer switches website to Tamil.'}
                 </p>
+              </div>
+
+              {/* Optional Bilingual Descriptions */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-semibold text-slate-800 mb-1">
+                    {isTa ? 'விளக்கம் (ஆங்கிலம் - விருப்பம்)' : 'Description (English, Optional)'}
+                  </label>
+                  <input
+                    type="text"
+                    value={form.descriptionEn}
+                    onChange={(e) => setForm((f) => ({ ...f, descriptionEn: e.target.value }))}
+                    placeholder="Short English description"
+                    className="w-full px-3 py-2 border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-primary/40 text-slate-900 text-xs sm:text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-800 mb-1">
+                    {isTa ? 'விளக்கம் (தமிழ் - விருப்பம்)' : 'Description (Tamil, Optional)'}
+                  </label>
+                  <input
+                    type="text"
+                    value={form.descriptionTa}
+                    onChange={(e) => setForm((f) => ({ ...f, descriptionTa: e.target.value }))}
+                    placeholder="தமிழ் விளக்கம் (விருப்பம்)"
+                    className="w-full px-3 py-2 border border-slate-300 rounded-xl focus:outline-none focus:ring-2 focus:ring-primary/40 text-slate-900 font-tamil text-xs sm:text-sm"
+                  />
+                </div>
               </div>
 
               {/* Category */}

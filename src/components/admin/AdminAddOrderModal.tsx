@@ -14,8 +14,13 @@ import { categories as staticCategories, type MenuItem } from '../../data/menu';
 import { dishService } from '../../services/dishService';
 import { orderService } from '../../services/orderService';
 import { customerService } from '../../services/customerService';
-import { getDishUnitConfig, MEASUREMENT_UNITS } from '../../data/units';
+import { getDishUnitConfig, MEASUREMENT_UNITS, normalizeUnitId } from '../../data/units';
 import { useLanguage } from '../../context/LanguageContext';
+import {
+  getLocalizedCategoryName,
+  matchesDishSearchQuery,
+  resolveDishCategoryId,
+} from '../../utils/foodLocalization';
 import {
   calculateOrderPaymentSummary,
   getPaymentStatusLabel,
@@ -95,7 +100,12 @@ export const AdminAddOrderModal: React.FC<AdminAddOrderModalProps> = ({
     return tomorrow.toISOString().split('T')[0];
   });
   const [deliveryTime, setDeliveryTime] = useState('');
+  const [cateringLocation, setCateringLocation] = useState('');
   const [deliveryAddress, setDeliveryAddress] = useState('');
+  const [city, setCity] = useState('');
+  const [pinCode, setPinCode] = useState('');
+  const [landmark, setLandmark] = useState('');
+  const [eventType, setEventType] = useState('');
   const [guestCount, setGuestCount] = useState<string>('');
   const [specialInstructions, setSpecialInstructions] = useState('');
   const [adminNotes, setAdminNotes] = useState('');
@@ -145,7 +155,7 @@ export const AdminAddOrderModal: React.FC<AdminAddOrderModalProps> = ({
     return customerService.search(customerSearchQuery).slice(0, 5);
   }, [customerSearchQuery]);
 
-  // Filtered dishes for selection
+  // Filtered dishes for selection (searches both English and Tamil cleanly)
   const filteredDishes = useMemo(() => {
     let result = allDishes;
 
@@ -154,16 +164,11 @@ export const AdminAddOrderModal: React.FC<AdminAddOrderModalProps> = ({
     }
 
     if (dishSearch.trim()) {
-      const q = dishSearch.toLowerCase();
-      result = result.filter((d) => {
-        const enMatch = d.name.toLowerCase().includes(q);
-        const taName = getDishNameTa(d.id, d.name).toLowerCase();
-        return enMatch || taName.includes(q);
-      });
+      result = result.filter((d) => matchesDishSearchQuery(d, dishSearch));
     }
 
     return result;
-  }, [allDishes, selectedCategoryFilter, dishSearch, getDishNameTa]);
+  }, [allDishes, selectedCategoryFilter, dishSearch]);
 
   if (!isOpen) return null;
 
@@ -326,11 +331,18 @@ export const AdminAddOrderModal: React.FC<AdminAddOrderModalProps> = ({
         mobile: cleanMobile,
         alternativeMobile: altMobile.replace(/\D/g, '') || undefined,
         orderSource,
-        eventAddress: deliveryAddress.trim() || 'Not specified',
-        eventType: orderSource,
+        cateringLocation: cateringLocation.trim() || undefined,
+        eventAddress: deliveryAddress.trim(),
+        city: city.trim() || undefined,
+        pinCode: pinCode.trim() || undefined,
+        landmark: landmark.trim() || undefined,
+        eventType: eventType.trim() || undefined,
         orderDate: deliveryDate,
         deliveryTime: deliveryTime.trim() || undefined,
-        items: orderItems,
+        items: orderItems.map((it) => ({
+          ...it,
+          categoryId: resolveDishCategoryId(it.dishId, it.dishName, it.categoryId),
+        })),
         guestCount: guestCount ? parseInt(guestCount, 10) : null,
         foodQuantities,
         totalAmount,
@@ -582,15 +594,81 @@ export const AdminAddOrderModal: React.FC<AdminAddOrderModalProps> = ({
                 />
               </div>
 
-              <div className="sm:col-span-2 lg:col-span-1">
+              <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  {isTa ? 'டெலிவரி முகவரி (விருப்பம்)' : 'Delivery Address (Optional)'}
+                  {isTa ? 'நிகழ்வு வகை (விருப்பத்தேர்வு)' : 'Event Type (Optional)'}
                 </label>
                 <input
                   type="text"
-                  placeholder={isTa ? 'முகவரி / மண்டபம் பெயர்' : 'Event hall or delivery address'}
+                  placeholder={isTa ? 'எ.கா. திருமணம், பிறந்தநாள்' : 'e.g. Wedding, Birthday'}
+                  value={eventType}
+                  onChange={(e) => setEventType(e.target.value)}
+                  className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/40"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  {isTa ? 'மண்டபம் / இடம் (Catering Location)' : 'Catering Location / Venue'}
+                </label>
+                <input
+                  type="text"
+                  placeholder={isTa ? 'மண்டபம் அல்லது நிகழ்ச்சி இடம்' : 'Hall or Venue name'}
+                  value={cateringLocation}
+                  onChange={(e) => setCateringLocation(e.target.value)}
+                  className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/40"
+                />
+              </div>
+
+              <div className="sm:col-span-2 lg:col-span-1">
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  {isTa ? 'நிகழ்ச்சி முகவரி (Address)' : 'Catering Address'}
+                </label>
+                <input
+                  type="text"
+                  placeholder={isTa ? 'கதவு எண், தெரு, பகுதி' : 'Door No., Street, Area'}
                   value={deliveryAddress}
                   onChange={(e) => setDeliveryAddress(e.target.value)}
+                  className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/40"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  {isTa ? 'நகரம் / ஊர் (City)' : 'City'}
+                </label>
+                <input
+                  type="text"
+                  placeholder={isTa ? 'எ.கா. காஞ்சிபுரம்' : 'e.g. Kanchipuram'}
+                  value={city}
+                  onChange={(e) => setCity(e.target.value)}
+                  className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/40"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  {isTa ? 'அஞ்சல் குறியீடு (PIN)' : 'PIN Code (Optional)'}
+                </label>
+                <input
+                  type="text"
+                  maxLength={10}
+                  placeholder="631501"
+                  value={pinCode}
+                  onChange={(e) => setPinCode(e.target.value)}
+                  className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/40"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  {isTa ? 'அடையாளம் (Landmark)' : 'Landmark (Optional)'}
+                </label>
+                <input
+                  type="text"
+                  placeholder={isTa ? 'அருகிலுள்ள அடையாளம்' : 'Nearby landmark'}
+                  value={landmark}
+                  onChange={(e) => setLandmark(e.target.value)}
                   className="w-full px-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/40"
                 />
               </div>
@@ -669,7 +747,7 @@ export const AdminAddOrderModal: React.FC<AdminAddOrderModalProps> = ({
                 <option value="all">{isTa ? 'அனைத்து பிரிவுகள்' : 'All Categories'}</option>
                 {staticCategories.map((c) => (
                   <option key={c.id} value={c.id}>
-                    {c.name}
+                    {getLocalizedCategoryName(c.id, lang, c.name)}
                   </option>
                 ))}
               </select>
@@ -721,7 +799,6 @@ export const AdminAddOrderModal: React.FC<AdminAddOrderModalProps> = ({
                 </p>
                 <div className="space-y-2">
                   {selectedItems.map((item, index) => {
-                    const unitConfig = getDishUnitConfig(item.categoryId);
                     const displayName = isTa ? getDishNameTa(item.dishId, item.dishName) : item.dishName;
 
                     return (
@@ -752,8 +829,8 @@ export const AdminAddOrderModal: React.FC<AdminAddOrderModalProps> = ({
                             </label>
                             <input
                               type="number"
-                              min="0.1"
-                              step="0.1"
+                              min="0.001"
+                              step="any"
                               value={item.quantity}
                               onChange={(e) =>
                                 handleUpdateItem(item.tempId, {
@@ -764,22 +841,19 @@ export const AdminAddOrderModal: React.FC<AdminAddOrderModalProps> = ({
                             />
                           </div>
 
-                          {/* Unit Selector */}
+                          {/* Unit Selector (all catering units supported) */}
                           <select
-                            value={item.unit}
+                            value={normalizeUnitId(item.unit)}
                             onChange={(e) =>
                               handleUpdateItem(item.tempId, { unit: e.target.value })
                             }
                             className="px-2.5 py-1 text-xs sm:text-sm font-medium bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/40"
                           >
-                            {unitConfig.options.map((u) => {
-                              const found = MEASUREMENT_UNITS.find((mu) => mu.id === u);
-                              return (
-                                <option key={u} value={u}>
-                                  {isTa && found ? found.labelTa : u}
-                                </option>
-                              );
-                            })}
+                            {MEASUREMENT_UNITS.map((mu) => (
+                              <option key={mu.id} value={mu.id}>
+                                {isTa ? mu.labelTa : mu.labelEn}
+                              </option>
+                            ))}
                           </select>
 
                           {/* Item Note */}

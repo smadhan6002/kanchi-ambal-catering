@@ -30,13 +30,24 @@ export type OrderSource =
 export type MeasurementUnit =
   | 'Kilograms'
   | 'kg'
+  | 'KG'
+  | 'Grams'
+  | 'G'
   | 'Litres'
-  | 'Cups'
+  | 'L'
+  | 'Millilitres'
+  | 'ML'
   | 'Pieces'
+  | 'Pcs'
+  | 'Guests'
+  | 'People'
+  | 'Plates'
+  | 'Bottles'
+  | 'Meals'
+  | 'Cups'
   | 'Boxes'
   | 'Packets'
-  | 'Portions'
-  | 'Plates';
+  | 'Portions';
 
 export interface OrderPayment {
   id: string;           // e.g. pay-001 or unique ID or UUID
@@ -54,8 +65,10 @@ export type PaymentStatus = 'Unpaid' | 'Partial' | 'Partially Paid' | 'Paid' | '
 export interface OrderItem {
   dishId: string;
   dishName: string;     // Snapshot — never changes even if dish is renamed/deleted
+  dishNameTa?: string;  // Optional bilingual Tamil snapshot
   categoryId: string;
-  quantity?: number;
+  categoryName?: string;
+  quantity?: number | null;
   unit?: string;
   notes?: string;
   price?: number;
@@ -94,7 +107,11 @@ export interface KitchenOrderSheet {
   customerName: string;
   mobile: string;
   alternativeMobile?: string;
+  cateringLocation?: string; // Venue / Hall / Mandapam name
   eventAddress?: string;
+  city?: string;
+  pinCode?: string;
+  landmark?: string;
   eventType?: string;
   orderDate: string;
   deliveryTime?: string;
@@ -116,7 +133,11 @@ export interface Order {
   mobile: string;
   alternativeMobile?: string;
   orderSource?: OrderSource;
+  cateringLocation?: string; // Venue / Hall / Mandapam name
   eventAddress: string;
+  city?: string;
+  pinCode?: string;
+  landmark?: string;
   eventType?: string;
   orderDate: string;    // Delivery date / event date yyyy-mm-dd
   deliveryTime?: string;
@@ -154,6 +175,9 @@ export interface Invoice {
 export interface AdminDish {
   id: string;
   name: string;
+  nameTa?: string;
+  descriptionEn?: string;
+  descriptionTa?: string;
   categoryId: string;
   image: string;        // base64 data URL for admin-added dishes
   isAdminAdded: boolean;

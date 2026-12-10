@@ -241,7 +241,7 @@ export const CartDrawer: React.FC = () => {
                                       className="flex items-center gap-1 text-[11px] px-2 py-1 rounded-md bg-white border border-orange-200 text-slate-800 font-medium shadow-2xs"
                                     >
                                       <span className="text-orange-600 font-bold text-[10px] w-3 text-center">{idx + 1}.</span>
-                                      <span className="truncate">{isTa ? dish.dishNameTa : dish.dishName}</span>
+                                      <span className="truncate">{dishName(dish.dishId, dish.dishName)}</span>
                                     </div>
                                   ))}
                                 </div>
@@ -260,7 +260,7 @@ export const CartDrawer: React.FC = () => {
                                       key={dish.dishId}
                                       className="inline-block text-[11px] px-2 py-0.5 rounded-md bg-white border border-emerald-200 text-slate-700 shadow-2xs font-medium"
                                     >
-                                      {isTa && dish.dishNameTa ? dish.dishNameTa : dish.dishName}
+                                      {dishName(dish.dishId, dish.dishName)}
                                     </span>
                                   ))}
                                 </div>

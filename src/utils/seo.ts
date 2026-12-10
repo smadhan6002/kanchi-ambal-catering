@@ -88,6 +88,7 @@ export function updatePageSEO(path: string, isTa: boolean = false) {
 
   // Twitter Card Tags
   setMetaTag('name', 'twitter:card', 'summary_large_image');
+  setMetaTag('name', 'twitter:url', `${SEO_CONFIG.canonicalBase}/`);
   setMetaTag('name', 'twitter:title', title);
   setMetaTag('name', 'twitter:description', description);
   setMetaTag('name', 'twitter:image', SEO_CONFIG.defaultImage);

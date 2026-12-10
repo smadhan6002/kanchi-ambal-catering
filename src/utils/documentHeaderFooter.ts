@@ -17,9 +17,14 @@ export const COMPUTER_GENERATED_NOTICE = {
   ta: 'இது காஞ்சி அம்பாள் கேட்டரிங் இணையதளம் மூலம் கணினியில் உருவாக்கப்பட்ட ஆவணமாகும். கையொப்பம் தேவையில்லை.',
 } as const;
 
+export const BUSINESS_FULL_ADDRESS = {
+  enLines: ['Address: No. 25, Mandapam Street,', 'Kanchipuram, Tamil Nadu – 631501, India.'],
+  taLines: ['முகவரி: எண் 25, மண்டபம் தெரு,', 'காஞ்சிபுரம், தமிழ்நாடு – 631501, இந்தியா.'],
+} as const;
+
 export const INVOICE_SYSTEM_NOTICE = {
   en: 'This is a system-generated invoice from Kanchi Ambal Catering. No handwritten signature is required.',
-  ta: 'இது காஞ்சி அம்பாள் கேட்டரிங் இணையதளம் மூலம் கணினியில் உருவாக்கப்பட்ட விலைப்பட்டியல். கையொப்பம் தேவையில்லை.',
+  ta: 'இது காஞ்சி அம்பாள் கேட்டரிங் நிறுவனத்தின் கணினி மூலம் உருவாக்கப்பட்ட விலைப்பட்டியல் ஆகும். கையொப்பம் தேவையில்லை.',
 } as const;
 
 export function getComputerGeneratedNotice(lang: 'en' | 'ta' | string = 'en'): string {
@@ -225,10 +230,57 @@ export interface DocumentHeaderOptions {
   bizName?: string;
   title: string;
   subtitle?: string;
+  addressLines?: readonly string[];
   badgeType: string;
   docNumber: string;
   statusOrDateLabel?: string;
   contactText?: string;
+}
+
+/**
+ * Computes the exact header height required (expands automatically when full multi-line
+ * business address lines are provided so text, logo, and right badge remain cleanly aligned).
+ */
+export function computeDocumentHeaderHeight(options: {
+  ctx: CanvasRenderingContext2D;
+  pageWidth?: number;
+  headerHeight?: number;
+  hasLogo?: boolean;
+  addressLines?: readonly string[];
+}): number {
+  const {
+    ctx,
+    pageWidth = PAGE_GEOMETRY.PAGE_WIDTH,
+    headerHeight = PAGE_GEOMETRY.HEADER_HEIGHT,
+    hasLogo = true,
+    addressLines,
+  } = options;
+
+  if (!addressLines || addressLines.length === 0) {
+    return headerHeight;
+  }
+
+  const leftX = PAGE_GEOMETRY.MARGIN_X;
+  const badgeW = PAGE_GEOMETRY.BADGE_WIDTH;
+  const badgeX = pageWidth - leftX - badgeW - 14;
+  const textX = leftX + (hasLogo ? 134 : 20);
+  const textMaxW = badgeX - textX - 24;
+
+  ctx.save();
+  ctx.font = '600 14.5px "Noto Sans Tamil", "Inter", sans-serif';
+  let wrappedAddressLineCount = 0;
+  for (const rawLine of addressLines) {
+    const wrapped = wrapCanvasText(ctx, rawLine, textMaxW);
+    wrappedAddressLineCount += Math.max(1, wrapped.length);
+  }
+  ctx.restore();
+
+  // Baseline layout:
+  //   BizName (y+38), Title (y+66), Subtitle (y+90),
+  //   Address lines starting y+116 (+21px each), Contact line below (+6px gap), bottom pad (+22px)
+  const lastAddrBottom = 116 + Math.max(0, wrappedAddressLineCount - 1) * 21;
+  const contactY = lastAddrBottom + 24;
+  return Math.max(headerHeight, contactY + 20);
 }
 
 /**
@@ -246,6 +298,7 @@ export function renderDocumentHeader(options: DocumentHeaderOptions): number {
     logo,
     title,
     subtitle,
+    addressLines,
     badgeType,
     docNumber,
     statusOrDateLabel,
@@ -256,21 +309,29 @@ export function renderDocumentHeader(options: DocumentHeaderOptions): number {
   const bizName = options.bizName || getBusinessName(isTa ? 'ta' : 'en');
   const leftX = PAGE_GEOMETRY.MARGIN_X;
   const contentWidth = pageWidth - leftX * 2;
+  const hasFullAddress = Boolean(addressLines && addressLines.length > 0);
+  const effectiveHeaderHeight = computeDocumentHeaderHeight({
+    ctx,
+    pageWidth,
+    headerHeight,
+    hasLogo: Boolean(logo),
+    addressLines,
+  });
 
   ctx.save();
 
   // 1. Header Background & Accent Stripe
   ctx.fillStyle = BRAND_COLORS.primary;
-  ctx.fillRect(leftX, y, contentWidth, headerHeight);
+  ctx.fillRect(leftX, y, contentWidth, effectiveHeaderHeight);
 
   ctx.fillStyle = BRAND_COLORS.accentGold;
-  ctx.fillRect(leftX, y + headerHeight - 4, contentWidth, 4);
+  ctx.fillRect(leftX, y + effectiveHeaderHeight - 4, contentWidth, 4);
 
-  // 2. Right-Side Badge Box (Dedicated, non-overlapping column)
+  // 2. Right-Side Badge Box (Dedicated, non-overlapping column, vertically centered)
   const badgeW = PAGE_GEOMETRY.BADGE_WIDTH;
   const badgeH = PAGE_GEOMETRY.BADGE_HEIGHT;
   const badgeX = pageWidth - leftX - badgeW - 14;
-  const badgeY = y + 16;
+  const badgeY = y + Math.round((effectiveHeaderHeight - badgeH) / 2);
 
   // Badge Container
   ctx.fillStyle = BRAND_COLORS.white;
@@ -330,10 +391,12 @@ export function renderDocumentHeader(options: DocumentHeaderOptions): number {
   }
 
   // 3. Left-Side Branding Section (Strictly bounded to textMaxW)
-  const logoRadius = 45;
+  const logoRadius = hasFullAddress ? 48 : 45;
   const logoCenterX = leftX + 22 + logoRadius;
-  const logoCenterY = y + 20 + logoRadius;
-  const logoSize = 82;
+  const logoCenterY = hasFullAddress
+    ? y + Math.round(effectiveHeaderHeight / 2)
+    : y + 20 + logoRadius;
+  const logoSize = hasFullAddress ? 88 : 82;
 
   // Logo Circle with Ivory Clip
   if (logo) {
@@ -362,8 +425,8 @@ export function renderDocumentHeader(options: DocumentHeaderOptions): number {
   }
 
   // Text Area Bounds (guaranteed no overlap with badge)
-  const textX = leftX + (logo ? 130 : 20);
-  const textMaxW = badgeX - textX - 25; // ~730px safe drawable width
+  const textX = leftX + (logo ? (hasFullAddress ? 136 : 130) : 20);
+  const textMaxW = badgeX - textX - 24;
 
   ctx.textAlign = 'left';
 
@@ -372,7 +435,7 @@ export function renderDocumentHeader(options: DocumentHeaderOptions): number {
     ctx,
     bizName,
     textX,
-    y + 40,
+    hasFullAddress ? y + 38 : y + 40,
     textMaxW,
     28,
     18,
@@ -387,7 +450,7 @@ export function renderDocumentHeader(options: DocumentHeaderOptions): number {
     ctx,
     title,
     textX,
-    y + 68,
+    hasFullAddress ? y + 66 : y + 68,
     textMaxW,
     16,
     12,
@@ -403,24 +466,43 @@ export function renderDocumentHeader(options: DocumentHeaderOptions): number {
     : 'Traditional Pure Vegetarian Feast & Catering Services';
   const subText = subtitle || defaultSub;
 
-  ctx.font = '12.5px "Noto Sans Tamil", "Inter", sans-serif';
+  ctx.font = hasFullAddress
+    ? '13.5px "Noto Sans Tamil", "Inter", sans-serif'
+    : '12.5px "Noto Sans Tamil", "Inter", sans-serif';
   ctx.fillStyle = BRAND_COLORS.white;
   const subLines = wrapCanvasText(ctx, subText, textMaxW);
   if (subLines.length > 0) {
-    ctx.fillText(subLines[0], textX, y + 92);
+    ctx.fillText(subLines[0], textX, hasFullAddress ? y + 90 : y + 92);
   }
 
-  // Line 4: Contact & Location Line
+  // Optional Complete Business Address (2-line wrapped white text, clearly legible)
+  let contactLineY = y + 116;
+  if (hasFullAddress && addressLines) {
+    ctx.font = '600 14.5px "Noto Sans Tamil", "Inter", sans-serif';
+    ctx.fillStyle = BRAND_COLORS.white;
+    let addrY = y + 116;
+    for (const rawAddrLine of addressLines) {
+      const wrappedAddr = wrapCanvasText(ctx, rawAddrLine, textMaxW);
+      const linesToDraw = wrappedAddr.length > 0 ? wrappedAddr : [rawAddrLine];
+      for (const l of linesToDraw) {
+        ctx.fillText(l, textX, addrY);
+        addrY += 21;
+      }
+    }
+    contactLineY = addrY + 3;
+  }
+
+  // Final Line: Business Phone / Contact Info
   const defaultContact = `Ph: +91 ${siteConfig.whatsappNumber}  •  Kanchipuram, Tamil Nadu`;
   const contactStr = contactText || defaultContact;
   drawFittedText(
     ctx,
     contactStr,
     textX,
-    y + 116,
+    contactLineY,
     textMaxW,
-    12,
-    10,
+    hasFullAddress ? 13.5 : 12,
+    10.5,
     '"Inter", "Noto Sans Tamil", sans-serif',
     'normal',
     '#FFEDD5',
@@ -430,7 +512,7 @@ export function renderDocumentHeader(options: DocumentHeaderOptions): number {
   ctx.restore();
 
   // Return next section's starting Y coordinate
-  return y + headerHeight + 16;
+  return y + effectiveHeaderHeight + 16;
 }
 
 export interface CompactHeaderOptions {
@@ -537,6 +619,76 @@ export function renderCompactDocumentHeader(options: CompactHeaderOptions): numb
   return y + headerHeight + 14;
 }
 
+export interface InvoiceNoticeMetrics {
+  lines: string[];
+  topSpacing: number;
+  lineHeight: number;
+  fontSizePx: number;
+  totalHeight: number;
+}
+
+/**
+ * Measures the relocated bold ~11pt system-generated invoice notice so pagination keeps
+ * the Payment Summary, Status Bar, and Notice together on the final page.
+ */
+export function measureInvoiceSystemNotice(
+  ctx: CanvasRenderingContext2D,
+  options: { pageWidth?: number; language: 'en' | 'ta' | string }
+): InvoiceNoticeMetrics {
+  const pageWidth = options.pageWidth ?? PAGE_GEOMETRY.PAGE_WIDTH;
+  const isTa = options.language === 'ta';
+  const text = INVOICE_SYSTEM_NOTICE[isTa ? 'ta' : 'en'];
+  const contentWidth = pageWidth - PAGE_GEOMETRY.MARGIN_X * 2;
+  const maxTextW = contentWidth - 80;
+  // On 1240px wide canvas scaled to 210mm (595.28pt), 23px renders at ~11.04 pt in final A4 PDF
+  const fontSizePx = isTa ? 21 : 23;
+  const lineHeight = 31;
+  const topSpacing = 38;
+  const bottomSpacing = 14;
+
+  ctx.save();
+  ctx.font = `bold ${fontSizePx}px "Noto Sans Tamil", "Inter", sans-serif`;
+  const lines = wrapCanvasText(ctx, text, maxTextW);
+  ctx.restore();
+
+  const resolvedLines = lines.length > 0 ? lines : [text];
+  return {
+    lines: resolvedLines,
+    topSpacing,
+    lineHeight,
+    fontSizePx,
+    totalHeight: topSpacing + resolvedLines.length * lineHeight + bottomSpacing,
+  };
+}
+
+/**
+ * Renders the system-generated invoice notice once below the Payment Summary & Status section,
+ * centered across the invoice content width in bold readable dark text (no signature line).
+ */
+export function renderInvoiceSystemNotice(options: {
+  ctx: CanvasRenderingContext2D;
+  y: number;
+  pageWidth?: number;
+  language: 'en' | 'ta' | string;
+}): number {
+  const { ctx, y, pageWidth = PAGE_GEOMETRY.PAGE_WIDTH, language } = options;
+  const metrics = measureInvoiceSystemNotice(ctx, { pageWidth, language });
+
+  ctx.save();
+  ctx.font = `bold ${metrics.fontSizePx}px "Noto Sans Tamil", "Inter", sans-serif`;
+  ctx.fillStyle = BRAND_COLORS.textDark;
+  ctx.textAlign = 'center';
+
+  let textY = y + metrics.topSpacing + 18;
+  for (const line of metrics.lines) {
+    ctx.fillText(line, pageWidth / 2, textY);
+    textY += metrics.lineHeight;
+  }
+
+  ctx.restore();
+  return y + metrics.totalHeight;
+}
+
 export interface DocumentFooterOptions {
   ctx: CanvasRenderingContext2D;
   pageWidth?: number;
@@ -547,11 +699,12 @@ export interface DocumentFooterOptions {
   docNumber?: string;
   bizName?: string;
   customNotice?: string;
+  hideNotice?: boolean;
 }
 
 /**
  * Renders standard document footer on every page:
- * - Line 1: Clear Computer-Generated Document Notice.
+ * - Line 1: Clear Computer-Generated Document Notice (unless relocated by Invoice PDF).
  * - Line 2: Business copyright/contact details + Page X of Y.
  */
 export function renderDocumentFooter(options: DocumentFooterOptions): void {
@@ -564,13 +717,14 @@ export function renderDocumentFooter(options: DocumentFooterOptions): void {
     totalPages,
     docNumber,
     customNotice,
+    hideNotice = false,
   } = options;
 
   const isTa = language === 'ta';
   const bizName = options.bizName || getBusinessName(isTa ? 'ta' : 'en');
   const leftX = PAGE_GEOMETRY.MARGIN_X;
   const contentWidth = pageWidth - leftX * 2;
-  const footerY = pageHeight - 82;
+  const footerY = hideNotice ? pageHeight - 70 : pageHeight - 82;
 
   ctx.save();
 
@@ -582,30 +736,33 @@ export function renderDocumentFooter(options: DocumentFooterOptions): void {
   ctx.lineTo(leftX + contentWidth, footerY);
   ctx.stroke();
 
-  // Row 1: Official System-Generated Document Notice
-  const notice = customNotice || getComputerGeneratedNotice(isTa ? 'ta' : 'en');
-  drawFittedText(
-    ctx,
-    notice,
-    pageWidth / 2,
-    footerY + 18,
-    contentWidth - 20,
-    11,
-    8.5,
-    '"Noto Sans Tamil", "Inter", sans-serif',
-    'italic',
-    BRAND_COLORS.textBody,
-    'center'
-  );
+  if (!hideNotice) {
+    // Row 1: Official System-Generated Document Notice
+    const notice = customNotice || getComputerGeneratedNotice(isTa ? 'ta' : 'en');
+    drawFittedText(
+      ctx,
+      notice,
+      pageWidth / 2,
+      footerY + 18,
+      contentWidth - 20,
+      11,
+      8.5,
+      '"Noto Sans Tamil", "Inter", sans-serif',
+      'italic',
+      BRAND_COLORS.textBody,
+      'center'
+    );
+  }
 
-  // Row 2: Metadata (Left) & Page Counter (Right)
+  // Metadata (Left) & Page Counter (Right)
+  const metaRowY = hideNotice ? footerY + 24 : footerY + 37;
   ctx.font = '11px "Noto Sans Tamil", "Inter", sans-serif';
   ctx.fillStyle = BRAND_COLORS.textMuted;
   ctx.textAlign = 'left';
   const metaStr = `${bizName}  •  Ph: +91 ${siteConfig.whatsappNumber}  •  Kanchipuram, Tamil Nadu${
     docNumber ? `  •  ${docNumber}` : ''
   }`;
-  ctx.fillText(metaStr, leftX, footerY + 37);
+  ctx.fillText(metaStr, leftX, metaRowY);
 
   // Page Counter
   const pageLabel = isTa ? 'பக்கம்' : 'Page';
@@ -613,7 +770,7 @@ export function renderDocumentFooter(options: DocumentFooterOptions): void {
   ctx.font = 'bold 11.5px "Inter", "Noto Sans Tamil", sans-serif';
   ctx.fillStyle = BRAND_COLORS.primary;
   ctx.textAlign = 'right';
-  ctx.fillText(`${pageLabel} ${currentPage} ${ofLabel} ${totalPages}`, pageWidth - leftX, footerY + 37);
+  ctx.fillText(`${pageLabel} ${currentPage} ${ofLabel} ${totalPages}`, pageWidth - leftX, metaRowY);
 
   ctx.restore();
 }

@@ -17,12 +17,15 @@ import {
   renderCompactDocumentHeader,
   renderDocumentFooter,
   renderDecorativePageFrame,
+  computeDocumentHeaderHeight,
+  measureInvoiceSystemNotice,
+  renderInvoiceSystemNotice,
   ensureFontsReady,
   loadImage,
   drawFittedText,
   wrapCanvasText,
   roundRect,
-  INVOICE_SYSTEM_NOTICE,
+  BUSINESS_FULL_ADDRESS,
   BRAND_COLORS,
   PAGE_GEOMETRY,
 } from './documentHeaderFooter';
@@ -338,7 +341,20 @@ export async function generateInvoicePDF(
     };
   });
 
-  // Measure Payment Summary & Notes height on final page
+  // Measure Payment Summary, Notes & System-Generated Notice height on final page
+  const addressLines = BUSINESS_FULL_ADDRESS[isTa ? 'taLines' : 'enLines'];
+  const invoiceHeaderH = computeDocumentHeaderHeight({
+    ctx,
+    pageWidth: PAGE_WIDTH,
+    headerHeight: PAGE_GEOMETRY.HEADER_HEIGHT,
+    hasLogo: Boolean(logo),
+    addressLines,
+  });
+  const noticeMetrics = measureInvoiceSystemNotice(ctx, {
+    pageWidth: PAGE_WIDTH,
+    language: lang,
+  });
+
   const paymentHistoryRows = Math.max(1, payments.length);
   const cardH = 38 + (3 + paymentHistoryRows) * 24 + 40;
   ctx.font = '11.5px "Noto Sans Tamil", "Inter", sans-serif';
@@ -348,11 +364,15 @@ export async function generateInvoicePDF(
     ? wrapCanvasText(ctx, order.notes.trim(), notesW - 28)
     : [];
   const notesBoxH = wrappedNotes.length > 0 ? 40 + wrappedNotes.length * 16 + 12 : 0;
-  const summaryBlockTotalH = Math.max(cardH, notesBoxH + 38) + 26;
+  ctx.font = 'italic 11.5px "Noto Sans Tamil", "Inter", sans-serif';
+  const thankYouLines = wrapCanvasText(ctx, L.thankYou, notesW);
+  const leftColumnH = (notesBoxH > 0 ? notesBoxH + 22 : 22) + thankYouLines.length * 16;
+  const summarySectionH = Math.max(cardH, leftColumnH);
+  const summaryBlockTotalH = 20 + summarySectionH + noticeMetrics.totalHeight;
 
   // ─── PAGINATE CLEANLY WITHOUT EMPTY PAGES OR CLIPPING ───────────────────
-  const maxPageBottomY = PAGE_HEIGHT - 98; // safe clear zone above raised footer (1672)
-  const p1TableStartY = 48 + 140 + 16 + metaBoxH + 16 + 38;
+  const maxPageBottomY = PAGE_HEIGHT - 88; // safe clear zone above footer divider (1684)
+  const p1TableStartY = 48 + invoiceHeaderH + 16 + metaBoxH + 16 + 38;
   const pNextTableStartY = 48 + 64 + 14 + 34 + 12 + 38;
 
   interface InvoicePage {
@@ -417,16 +437,19 @@ export async function generateInvoicePDF(
         ctx,
         pageWidth: PAGE_WIDTH,
         y: 48,
-        headerHeight: 140,
+        headerHeight: invoiceHeaderH,
         language: lang,
         logo,
         bizName,
         title: L.title,
         subtitle: L.subtitle,
+        addressLines,
         badgeType: L.badgeType,
         docNumber: invoice.id,
         statusOrDateLabel: `${formatDate(invoice.generatedAt, isTa)} • ${paymentStatusDisplay}`,
-        contactText: `Ph: +91 ${siteConfig.whatsappNumber}  •  Kanchipuram, Tamil Nadu`,
+        contactText: isTa
+          ? `தொலைபேசி: +91 ${siteConfig.whatsappNumber}`
+          : `Ph: +91 ${siteConfig.whatsappNumber}`,
       });
 
       const drawBox = (
@@ -757,9 +780,20 @@ export async function generateInvoicePDF(
         '#FFFFFF',
         'center'
       );
+
+      // Relocated prominent bold system-generated notice (once per invoice, directly below payment status)
+      const leftColBottomY =
+        (wrappedNotes.length > 0 ? y + notesBoxH + 22 : y + 22) + tyLines.length * 16;
+      const summaryBottomY = Math.max(y + cardH, leftColBottomY);
+      renderInvoiceSystemNotice({
+        ctx,
+        y: summaryBottomY,
+        pageWidth: PAGE_WIDTH,
+        language: lang,
+      });
     }
 
-    // ─── SYSTEM-GENERATED INVOICE FOOTER NOTICE ON EVERY PAGE ───────────────
+    // ─── COMPACT FOOTER (NOTICE REMOVED FROM FOOTER) ────────────────────────
     renderDocumentFooter({
       ctx,
       pageWidth: PAGE_WIDTH,
@@ -769,7 +803,7 @@ export async function generateInvoicePDF(
       totalPages,
       docNumber: invoice.id,
       bizName,
-      customNotice: INVOICE_SYSTEM_NOTICE[isTa ? 'ta' : 'en'],
+      hideNotice: true,
     });
 
     const pageDataUrl = canvas.toDataURL('image/jpeg', 0.95);

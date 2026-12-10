@@ -1,0 +1,67 @@
+@import "tailwindcss";
+
+@theme {
+  --color-primary: #ea580c;
+  --color-primary-dark: #c2410c;
+  --color-primary-light: #ffedd5;
+  --font-sans: "Inter", "system-ui", "sans-serif";
+}
+
+:root {
+  --color-primary: #ea580c;
+  --color-primary-dark: #c2410c;
+  --color-light-bg: #fff7ed;
+  --color-light-border: #fed7aa;
+  --color-body-text: #1e293b;
+  --color-muted-text: #64748b;
+  --color-text-primary: #0f172a;
+  --color-text-secondary: #334155;
+  --color-text-muted: #64748b;
+  --color-link: #ea580c;
+}
+
+body {
+  color: #1e293b;
+  background-color: #f8fafc;
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Headings default to rich dark slate */
+h1, h2, h3, h4, h5, h6 {
+  color: #0f172a;
+}
+
+/* Hero Section Heading: Pure white fill with royal blue stroke outline */
+.hero-title {
+  color: #FFFFFF !important;
+  -webkit-text-fill-color: #FFFFFF !important;
+  -webkit-text-stroke: 1.5px #1675E8;
+  paint-order: stroke fill;
+  font-weight: 800;
+  text-align: center;
+  text-shadow: 0 2px 5px rgba(0, 0, 0, 0.22), 0 1px 3px rgba(22, 117, 232, 0.3);
+}
+
+@media (min-width: 640px) {
+  .hero-title {
+    -webkit-text-stroke: 2px #1675E8;
+    text-shadow: 0 3px 6px rgba(0, 0, 0, 0.25), 0 1px 4px rgba(22, 117, 232, 0.35);
+  }
+}
+
+@media (min-width: 1024px) {
+  .hero-title {
+    -webkit-text-stroke: 2.5px #1675E8;
+    text-shadow: 0 4px 8px rgba(0, 0, 0, 0.28), 0 2px 5px rgba(22, 117, 232, 0.4);
+  }
+}
+
+/* Hide scrollbar for category nav but allow smooth scrolling */
+.hide-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.hide-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}

@@ -1,0 +1,1517 @@
+/**
+ * orderService — Order persistence with Supabase production backend & local storage fallback.
+ * Keeps orders, items, food quantities, and payment history synchronized authoritatively.
+ */
+import type { Order, OrderPayment, OrderStatus, PaymentMethod, PaymentStatus } from '../types/admin';
+import { supabase, isSupabaseConfigured, hasAuthenticatedSession } from '../lib/supabase';
+import {
+  calculateOrderPaymentSummary,
+  getOrderBalanceDue,
+  getOrderPaymentStatus,
+  getOrderTotalPaid,
+  getValidOrderPayments,
+  normalizePaymentStatus,
+  roundCurrency,
+  validatePaymentEntry,
+  type OrderPaymentSummary,
+} from '../utils/paymentCalculations';
+import {
+  paymentService,
+  syncOrderSummaryColumns,
+} from './paymentService';
+import { dishService } from './dishService';
+import { resolveDishCategoryId } from '../utils/foodLocalization';
+
+const unavailableOrderRpcs = new Set<string>();
+
+const ORDERS_KEY = 'annapoorna_orders';
+const ORDER_COUNTER_KEY = 'annapoorna_order_counter';
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function getCounter(): number {
+  return parseInt(localStorage.getItem(ORDER_COUNTER_KEY) || '0', 10);
+}
+
+function generateOrderId(existingOrders: Order[] = []): string {
+  let counter = getCounter();
+  for (const o of existingOrders) {
+    for (const candidate of [o.orderNumber, o.id]) {
+      if (candidate && candidate.startsWith('ORD-')) {
+        const parsed = parseInt(candidate.replace('ORD-', ''), 10);
+        if (!isNaN(parsed) && parsed > counter) {
+          counter = parsed;
+        }
+      }
+    }
+  }
+
+  let next = counter + 1;
+  let candidate = `ORD-${String(next).padStart(4, '0')}`;
+  while (existingOrders.some((o) => o.orderNumber === candidate || o.id === candidate)) {
+    next++;
+    candidate = `ORD-${String(next).padStart(4, '0')}`;
+  }
+
+  localStorage.setItem(ORDER_COUNTER_KEY, String(next));
+  return candidate;
+}
+
+/**
+ * Returns only valid recorded payments for an order.
+ * Never fabricates synthetic Cash payments from balance fields.
+ */
+export function normalizeOrderPayments(order: Order): OrderPayment[] {
+  return getValidOrderPayments(order);
+}
+
+export { getOrderTotalPaid, getOrderBalanceDue, getOrderPaymentStatus, normalizePaymentStatus };
+
+function applySummaryToOrder(
+  order: Order,
+  totalAmountInput: number,
+  paymentsInput: OrderPayment[]
+): { order: Order; summary: OrderPaymentSummary } {
+  const summary = calculateOrderPaymentSummary(totalAmountInput, paymentsInput);
+  const updated: Order = {
+    ...order,
+    totalAmount: summary.totalAmount,
+    advanceAmount: summary.totalPaid,
+    balancePaid: 0,
+    payments: summary.payments,
+    paymentStatus: summary.paymentStatus,
+  };
+  return { order: updated, summary };
+}
+
+interface SupabaseOrderRow {
+  id: string;
+  order_number?: string | null;
+  customer_id?: string | null;
+  customer_name: string;
+  phone?: string | null;
+  mobile?: string | null;
+  alternative_mobile?: string | null;
+  order_source?: string | null;
+  catering_location?: string | null;
+  event_address?: string | null;
+  city?: string | null;
+  pin_code?: string | null;
+  landmark?: string | null;
+  event_type?: string | null;
+  order_date?: string | null;
+  delivery_date?: string | null;
+  delivery_time?: string | null;
+  guest_count?: number | null;
+  food_quantity?: number | null;
+  quantity_unit?: string | null;
+  food_quantities?: unknown;
+  total_amount?: number | null;
+  advance_amount?: number | null;
+  paid_amount?: number | null;
+  balance_amount?: number | null;
+  balance_paid?: number | null;
+  payment_status?: string | null;
+  order_status?: string | null;
+  payments?: unknown;
+  status?: string | null;
+  kitchen_sheet_status?: string | null;
+  notes?: string | null;
+  admin_notes?: string | null;
+  invoice_generated?: boolean | null;
+  created_at?: string;
+  updated_at?: string;
+}
+
+interface PackedItemMeta {
+  i: number;
+  dishId?: string;
+  categoryId?: string;
+  notes?: string;
+}
+
+function safeEncode(val: string): string {
+  return encodeURIComponent(val);
+}
+
+function safeDecode(val: string): string {
+  try {
+    return decodeURIComponent(val);
+  } catch {
+    return val;
+  }
+}
+
+function sanitizeTagValue(val: string): string {
+  return val.replace(/\[/g, '(').replace(/\]/g, ')').trim();
+}
+
+function parsePackedNotes(notesStr?: string | null): {
+  cateringLocation: string;
+  eventAddress: string;
+  city: string;
+  pinCode: string;
+  landmark: string;
+  eventType: string;
+  orderSource: string;
+  deliveryTime: string;
+  alternativeMobile: string;
+  adminNotes: string;
+  kitchenSheetStatus: string;
+  itemMeta: PackedItemMeta[];
+  cleanNotes: string;
+} {
+  let cateringLocation = '';
+  let eventAddress = '';
+  let city = '';
+  let pinCode = '';
+  let landmark = '';
+  let eventType = '';
+  let orderSource = 'Website';
+  let deliveryTime = '';
+  let alternativeMobile = '';
+  let adminNotes = '';
+  let kitchenSheetStatus = '';
+  let itemMeta: PackedItemMeta[] = [];
+  let cleanNotes = notesStr || '';
+
+  if (cleanNotes) {
+    const extractTag = (tag: string): string => {
+      const rx = new RegExp(`\\[${tag}:\\s*([^\\]]*)\\]`, 'i');
+      const m = cleanNotes.match(rx);
+      if (m) {
+        cleanNotes = cleanNotes.replace(m[0], '').trim();
+        return m[1].trim();
+      }
+      return '';
+    };
+
+    cateringLocation = extractTag('Venue');
+    eventAddress = extractTag('Address');
+    city = extractTag('City');
+    pinCode = extractTag('PIN');
+    landmark = extractTag('Landmark');
+    eventType = extractTag('Event');
+    const extractedSrc = extractTag('Source');
+    if (extractedSrc) orderSource = extractedSrc;
+    deliveryTime = extractTag('Time');
+    alternativeMobile = extractTag('AltPhone');
+    const rawAdmin = extractTag('AdminNotes');
+    if (rawAdmin) adminNotes = safeDecode(rawAdmin);
+    kitchenSheetStatus = extractTag('Kitchen');
+    const rawItemMeta = extractTag('ItemMeta');
+    if (rawItemMeta) {
+      try {
+        const parsed = JSON.parse(safeDecode(rawItemMeta));
+        if (Array.isArray(parsed)) itemMeta = parsed;
+      } catch {
+        // Ignore malformed legacy metadata
+      }
+    }
+
+    // Check pipe format fallback: Address: ... | Event: ... | Source: ...
+    if (cleanNotes.includes('Address:') || cleanNotes.includes('Event:') || cleanNotes.includes('Source:')) {
+      const parts = cleanNotes.split(' | ');
+      const remaining: string[] = [];
+      parts.forEach((p) => {
+        if (p.startsWith('Address:') && !eventAddress) {
+          eventAddress = p.replace('Address:', '').trim();
+        } else if (p.startsWith('Event:') && !eventType) {
+          eventType = p.replace('Event:', '').trim();
+        } else if (p.startsWith('Source:')) {
+          orderSource = p.replace('Source:', '').trim();
+        } else {
+          remaining.push(p);
+        }
+      });
+      cleanNotes = remaining.join(' | ');
+    }
+  }
+
+  return {
+    cateringLocation,
+    eventAddress,
+    city,
+    pinCode,
+    landmark,
+    eventType,
+    orderSource,
+    deliveryTime,
+    alternativeMobile,
+    adminNotes,
+    kitchenSheetStatus,
+    itemMeta,
+    cleanNotes,
+  };
+}
+
+function packOrderNotes(order: {
+  cateringLocation?: string;
+  eventAddress?: string;
+  city?: string;
+  pinCode?: string;
+  landmark?: string;
+  eventType?: string;
+  orderSource?: string;
+  deliveryTime?: string;
+  alternativeMobile?: string;
+  adminNotes?: string;
+  kitchenSheetStatus?: string;
+  items?: Order['items'];
+}, cleanNotes: string): string {
+  const tokens: string[] = [];
+  if (order.cateringLocation?.trim()) tokens.push(`[Venue: ${sanitizeTagValue(order.cateringLocation)}]`);
+  if (order.eventAddress?.trim()) tokens.push(`[Address: ${sanitizeTagValue(order.eventAddress)}]`);
+  if (order.city?.trim()) tokens.push(`[City: ${sanitizeTagValue(order.city)}]`);
+  if (order.pinCode?.trim()) tokens.push(`[PIN: ${sanitizeTagValue(order.pinCode)}]`);
+  if (order.landmark?.trim()) tokens.push(`[Landmark: ${sanitizeTagValue(order.landmark)}]`);
+  if (order.eventType?.trim()) tokens.push(`[Event: ${sanitizeTagValue(order.eventType)}]`);
+  if (order.orderSource?.trim()) tokens.push(`[Source: ${sanitizeTagValue(order.orderSource)}]`);
+  if (order.deliveryTime?.trim()) tokens.push(`[Time: ${sanitizeTagValue(order.deliveryTime)}]`);
+  if (order.alternativeMobile?.trim()) tokens.push(`[AltPhone: ${sanitizeTagValue(order.alternativeMobile)}]`);
+  if (order.adminNotes?.trim()) tokens.push(`[AdminNotes: ${safeEncode(order.adminNotes.trim())}]`);
+  if (order.kitchenSheetStatus && order.kitchenSheetStatus !== 'Not Prepared') {
+    tokens.push(`[Kitchen: ${sanitizeTagValue(order.kitchenSheetStatus)}]`);
+  }
+  if (Array.isArray(order.items) && order.items.length > 0) {
+    const compactMeta: PackedItemMeta[] = [];
+    order.items.forEach((it, idx) => {
+      const catId = resolveDishCategoryId(it.dishId, it.dishName, it.categoryId);
+      const hasCustomNote = Boolean(it.notes && it.notes.trim());
+      const hasCustomCat = Boolean(catId && catId !== 'starters');
+      const hasDishId = Boolean(it.dishId);
+      if (hasCustomNote || hasCustomCat || hasDishId) {
+        compactMeta.push({
+          i: idx,
+          ...(hasDishId ? { dishId: it.dishId } : {}),
+          ...(hasCustomCat ? { categoryId: catId } : {}),
+          ...(hasCustomNote ? { notes: it.notes!.trim() } : {}),
+        });
+      }
+    });
+    if (compactMeta.length > 0) {
+      tokens.push(`[ItemMeta: ${safeEncode(JSON.stringify(compactMeta))}]`);
+    }
+  }
+  const extra = cleanNotes.trim();
+  return [...tokens, ...(extra ? [extra] : [])].join(' ').trim();
+}
+
+function hasCachedInvoiceForOrder(orderUuid: string, orderNumber?: string): boolean {
+  try {
+    if (typeof localStorage === 'undefined') return false;
+    const raw = JSON.parse(localStorage.getItem('annapoorna_invoices') || '[]') as Array<{
+      orderId?: string;
+      orderNumber?: string;
+    }>;
+    return raw.some(
+      (inv) =>
+        inv.orderId === orderUuid ||
+        (orderNumber ? inv.orderId === orderNumber || inv.orderNumber === orderNumber : false)
+    );
+  } catch {
+    return false;
+  }
+}
+
+function mergeItemMeta(
+  items: Order['items'],
+  metaList: PackedItemMeta[]
+): Order['items'] {
+  if (!metaList || metaList.length === 0) return items;
+  return items.map((it, idx) => {
+    const m = metaList.find((x) => x.i === idx);
+    if (!m) return it;
+    const resolvedDishId = m.dishId || it.dishId;
+    return {
+      ...it,
+      dishId: resolvedDishId,
+      categoryId: resolveDishCategoryId(resolvedDishId, it.dishName, m.categoryId || it.categoryId),
+      notes: it.notes || m.notes || undefined,
+    };
+  });
+}
+
+function buildVerifiedOrderItemRows(orderUuid: string, items: Order['items']): Array<Record<string, any>> {
+  return items.map((it) => {
+    const qty =
+      it.quantity !== undefined && it.quantity !== null && Number(it.quantity) > 0
+        ? Math.round(Number(it.quantity) * 1000) / 1000
+        : null;
+    const unitPrice = it.price !== undefined && it.price !== null && Number(it.price) > 0 ? Number(it.price) : 0;
+    const subtotal = qty !== null && unitPrice > 0 ? roundCurrency(qty * unitPrice) : 0;
+    const safeDishId = dishService.hasSupabaseDishId(it.dishId) ? it.dishId : null;
+    return {
+      order_id: orderUuid,
+      dish_id: safeDishId,
+      dish_name: it.dishName,
+      quantity: qty,
+      unit: it.unit || null,
+      price: unitPrice,
+      subtotal,
+    };
+  });
+}
+
+function mapRowToOrder(row: SupabaseOrderRow): { order: Order; itemMeta: PackedItemMeta[] } {
+  const rawPayments = Array.isArray(row.payments) ? (row.payments as OrderPayment[]) : [];
+  const validPayments = getValidOrderPayments(rawPayments);
+  const summary = calculateOrderPaymentSummary(Number(row.total_amount) || 0, validPayments);
+  const parsed = parsePackedNotes(row.notes);
+
+  const normalizeField = (val?: string | null) => {
+    const trimmed = (val || '').trim();
+    return trimmed && trimmed.toLowerCase() !== 'not specified' ? trimmed : '';
+  };
+
+  const cateringLocation = normalizeField(row.catering_location) || normalizeField(parsed.cateringLocation) || undefined;
+  const eventAddress = normalizeField(row.event_address) || normalizeField(parsed.eventAddress) || '';
+  const city = normalizeField(row.city) || normalizeField(parsed.city) || undefined;
+  const pinCode = normalizeField(row.pin_code) || normalizeField(parsed.pinCode) || undefined;
+  const landmark = normalizeField(row.landmark) || normalizeField(parsed.landmark) || undefined;
+  const eventType = normalizeField(row.event_type) || normalizeField(parsed.eventType) || undefined;
+  const orderSource = (row.order_source || parsed.orderSource || 'Website') as Order['orderSource'];
+  const deliveryTime = normalizeField(row.delivery_time) || normalizeField(parsed.deliveryTime) || undefined;
+  const alternativeMobile = normalizeField(row.alternative_mobile) || normalizeField(parsed.alternativeMobile) || undefined;
+  const adminNotes = normalizeField(row.admin_notes) || parsed.adminNotes || undefined;
+  const kitchenSheetStatus = (row.kitchen_sheet_status ||
+    parsed.kitchenSheetStatus ||
+    'Not Prepared') as Order['kitchenSheetStatus'];
+  const notes = parsed.cleanNotes;
+
+  const orderNum =
+    row.order_number ||
+    (row.id && row.id.startsWith('ORD-') ? row.id : `ORD-${String(row.id).slice(0, 4).toUpperCase()}`);
+
+  const order: Order = {
+    id: row.id,
+    orderNumber: orderNum,
+    customerId: row.customer_id || undefined,
+    customerName: row.customer_name || 'Customer',
+    mobile: row.mobile || row.phone || '',
+    alternativeMobile,
+    orderSource,
+    cateringLocation,
+    eventAddress,
+    city,
+    pinCode,
+    landmark,
+    eventType,
+    orderDate: row.order_date || row.delivery_date || new Date().toISOString().split('T')[0],
+    deliveryTime,
+    guestCount: row.guest_count !== null && row.guest_count !== undefined ? Number(row.guest_count) : null,
+    items: [], // Will be filled from order_items + itemMeta
+    foodQuantities: Array.isArray(row.food_quantities) ? row.food_quantities : undefined,
+    totalAmount: summary.totalAmount,
+    advanceAmount: summary.totalPaid,
+    balancePaid: 0,
+    payments: summary.payments,
+    paymentStatus: summary.paymentStatus,
+    status: (row.status || row.order_status || 'Pending') as OrderStatus,
+    kitchenSheetStatus,
+    notes,
+    adminNotes,
+    invoiceGenerated: Boolean(row.invoice_generated) || hasCachedInvoiceForOrder(row.id, orderNum),
+    createdAt: row.created_at || new Date().toISOString(),
+    updatedAt: row.updated_at || undefined,
+  };
+
+  return { order, itemMeta: parsed.itemMeta };
+}
+
+function generateUuid(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0;
+    const v = c === 'x' ? r : (r & 0x3) | 0x8;
+    return v.toString(16);
+  });
+}
+
+/**
+ * Maps an `Order` strictly to the 16 verified columns of `public.orders`:
+ * id, order_number, customer_id, customer_name, phone, delivery_date, guest_count,
+ * food_quantity, quantity_unit, total_amount, advance_amount, balance_amount,
+ * payment_status, order_status, notes, created_at.
+ */
+function mapOrderToRow(order: Order, orderUuid: string, orderNumber: string): Record<string, any> {
+  const combinedNotes = packOrderNotes(order, order.notes || '');
+  const summary = calculateOrderPaymentSummary(order.totalAmount, order.payments);
+  const firstQuantifiedItem = (order.items || []).find(
+    (it) => it.quantity !== undefined && it.quantity !== null && Number(it.quantity) > 0
+  );
+
+  return {
+    id: orderUuid,
+    order_number: orderNumber,
+    customer_id: order.customerId || null,
+    customer_name: order.customerName,
+    phone: order.mobile,
+    delivery_date: order.orderDate,
+    guest_count: order.guestCount ?? null,
+    food_quantity: firstQuantifiedItem ? Number(firstQuantifiedItem.quantity) : null,
+    quantity_unit: firstQuantifiedItem?.unit || null,
+    total_amount: summary.totalAmount,
+    advance_amount: summary.totalPaid,
+    balance_amount: summary.balanceDue,
+    payment_status: summary.paymentStatus,
+    order_status: order.status || 'Pending',
+    notes: combinedNotes,
+    created_at: order.createdAt,
+  };
+}
+
+function mapDbOrderItemRow(it: any): Order['items'][number] {
+  const rawQty =
+    it.quantity !== null && it.quantity !== undefined && it.quantity !== ''
+      ? Number(it.quantity)
+      : undefined;
+  return {
+    dishId: it.dish_id || it.dish_name,
+    dishName: it.dish_name,
+    categoryId: resolveDishCategoryId(it.dish_id, it.dish_name, it.category_id),
+    quantity: rawQty !== undefined && !Number.isNaN(rawQty) && rawQty > 0 ? rawQty : undefined,
+    unit: it.unit || undefined,
+    notes: it.notes || undefined,
+    price: it.price !== undefined && it.price !== null ? Number(it.price) : undefined,
+  };
+}
+
+export const orderService = {
+  /**
+   * Synchronizes orders and items directly from Supabase (paginated to prevent truncation)
+   */
+  async syncFromSupabase(): Promise<Order[]> {
+    if (!(await hasAuthenticatedSession())) return this.getAll();
+
+    try {
+      const PAGE_SIZE = 500;
+      const orderRows: SupabaseOrderRow[] = [];
+      let from = 0;
+      while (true) {
+        const { data: pageRows, error: ordErr } = await supabase
+          .from('orders')
+          .select('*')
+          .order('created_at', { ascending: false })
+          .range(from, from + PAGE_SIZE - 1);
+
+        if (ordErr) {
+          console.warn('Failed to load orders from Supabase:', ordErr.message);
+          return this.getAll();
+        }
+        if (!pageRows || pageRows.length === 0) break;
+        orderRows.push(...(pageRows as SupabaseOrderRow[]));
+        if (pageRows.length < PAGE_SIZE) break;
+        from += PAGE_SIZE;
+      }
+
+      if (Array.isArray(orderRows)) {
+        const itemsByOrderId: Record<string, Order['items']> = {};
+        let paymentsByOrderId: Record<string, OrderPayment[]> = {};
+        let paymentsQuerySucceeded = false;
+
+        if (orderRows.length > 0) {
+          const orderIds = orderRows.map((r) => r.id);
+
+          // Fetch items in chunks to support large order sets cleanly
+          const CHUNK = 200;
+          for (let i = 0; i < orderIds.length; i += CHUNK) {
+            const sliceIds = orderIds.slice(i, i + CHUNK);
+            const { data: itemRows } = await supabase
+              .from('order_items')
+              .select('*')
+              .in('order_id', sliceIds);
+
+            if (Array.isArray(itemRows)) {
+              itemRows.forEach((it) => {
+                if (!itemsByOrderId[it.order_id]) itemsByOrderId[it.order_id] = [];
+                itemsByOrderId[it.order_id].push(mapDbOrderItemRow(it));
+              });
+            }
+          }
+
+          // Fetch payments via centralized paymentService (never fails on null created_at)
+          try {
+            paymentsByOrderId = await paymentService.fetchPaymentsForOrders(orderIds);
+            paymentsQuerySucceeded = true;
+          } catch (payErr) {
+            console.error('[orderService] Failed to load payments in sync:', payErr);
+          }
+        }
+
+        const localOrders = this.getAll();
+        const localMap = new Map(localOrders.map((o) => [o.orderNumber || o.id, o]));
+
+        const mappedOrders: Order[] = orderRows.map((row) => {
+          const { order: ord, itemMeta } = mapRowToOrder(row);
+          const dbItems = itemsByOrderId[ord.id] || (ord.orderNumber ? itemsByOrderId[ord.orderNumber] : null);
+          const localMatch = localMap.get(ord.orderNumber || ord.id);
+          const resolvedItems = (dbItems && dbItems.length > 0) ? dbItems : (localMatch?.items || []);
+          ord.items = mergeItemMeta(resolvedItems, itemMeta);
+
+          // Never assume zero payments when the payments query failed
+          const authoritativePayments = paymentsQuerySucceeded
+            ? (paymentsByOrderId[ord.id] || [])
+            : (localMatch?.payments?.length ? localMatch.payments : getValidOrderPayments(ord.payments));
+
+          return applySummaryToOrder(ord, ord.totalAmount, authoritativePayments).order;
+        });
+
+        // Store latest in local cache
+        localStorage.setItem(ORDERS_KEY, JSON.stringify(mappedOrders));
+        return mappedOrders;
+      }
+    } catch (err) {
+      console.warn('Order sync error:', err);
+    }
+    return this.getAll();
+  },
+
+  getAll(): Order[] {
+    try {
+      const raw = JSON.parse(localStorage.getItem(ORDERS_KEY) || '[]') as Order[];
+      return raw.map((order) => applySummaryToOrder(order, order.totalAmount, order.payments || []).order);
+    } catch {
+      return [];
+    }
+  },
+
+  getById(id: string): Order | undefined {
+    return this.getAll().find((o) => o.id === id || o.orderNumber === id);
+  },
+
+  async create(data: Omit<Order, 'id' | 'createdAt' | 'invoiceGenerated'>): Promise<Order> {
+    const orders = this.getAll();
+    const validPayments = getValidOrderPayments(data.payments || []);
+    const initialSummary = calculateOrderPaymentSummary(data.totalAmount, validPayments);
+
+    const orderNumber = generateOrderId(orders);
+    const orderUuid = generateUuid();
+
+    const order: Order = {
+      ...data,
+      id: orderUuid,
+      orderNumber,
+      orderSource: data.orderSource || 'Website',
+      createdAt: new Date().toISOString(),
+      invoiceGenerated: false,
+      totalAmount: initialSummary.totalAmount,
+      advanceAmount: initialSummary.totalPaid,
+      balancePaid: 0,
+      payments: validPayments,
+      paymentStatus: initialSummary.paymentStatus,
+    };
+
+    // 1. Primary permanent save to Supabase
+    if (isSupabaseConfigured) {
+      console.log(`[orderService] Persisting order ${orderNumber} (${orderUuid}) to Supabase...`);
+
+      // Only use public anonymous submit_order RPC when there are no admin-recorded payments and RPC is available
+      if (validPayments.length === 0 && !unavailableOrderRpcs.has('submit_order')) {
+        try {
+          const rpcPayload = {
+            customer_name: data.customerName,
+            mobile: data.mobile,
+            alternative_mobile: data.alternativeMobile || null,
+            catering_location: data.cateringLocation || null,
+            event_address: data.eventAddress,
+            city: data.city || null,
+            pin_code: data.pinCode || null,
+            landmark: data.landmark || null,
+            event_type: data.eventType || 'Catering',
+            order_date: data.orderDate,
+            delivery_time: data.deliveryTime || null,
+            guest_count: data.guestCount || null,
+            notes: packOrderNotes(order, data.notes || ''),
+            food_quantities: data.foodQuantities || [],
+            items: (data.items || []).map((it) => ({
+              dish_id: dishService.hasSupabaseDishId(it.dishId) ? it.dishId : null,
+              dish_name: it.dishName,
+              category_id: resolveDishCategoryId(it.dishId, it.dishName, it.categoryId),
+              quantity:
+                it.quantity !== undefined && it.quantity !== null && Number(it.quantity) > 0
+                  ? Number(it.quantity)
+                  : null,
+              unit: it.unit || null,
+              notes: it.notes || null,
+              price: it.price || 0,
+            })),
+          };
+
+          const { data: rpcRes, error: rpcErr } = await supabase.rpc('submit_order', { payload: rpcPayload });
+
+          if (!rpcErr && rpcRes && rpcRes.success) {
+            console.log(`[orderService] Order ${rpcRes.order_number} (${rpcRes.order_id}) created successfully via atomic RPC.`);
+            const savedOrder: Order = applySummaryToOrder(
+              {
+                ...order,
+                id: rpcRes.order_id,
+                orderNumber: rpcRes.order_number,
+              },
+              order.totalAmount,
+              []
+            ).order;
+            orders.unshift(savedOrder);
+            localStorage.setItem(ORDERS_KEY, JSON.stringify(orders));
+            return savedOrder;
+          } else if (rpcErr) {
+            if (rpcErr.code === 'PGRST202' || rpcErr.code === '42883' || rpcErr.code === '42703') {
+              unavailableOrderRpcs.add('submit_order');
+            }
+            console.warn('[orderService] RPC submit_order fallback to direct insert:', rpcErr.message);
+          }
+        } catch (rpcEx) {
+          unavailableOrderRpcs.add('submit_order');
+          console.warn('[orderService] RPC call exception, continuing with direct insert:', rpcEx);
+        }
+      }
+
+      const verifiedRow = mapOrderToRow(order, orderUuid, orderNumber);
+      const ordResult = await supabase.from('orders').insert(verifiedRow);
+
+      if (ordResult.error) {
+        console.error('[orderService] Supabase order insertion failed:', {
+          code: ordResult.error.code,
+          message: ordResult.error.message,
+          details: ordResult.error.details,
+          hint: ordResult.error.hint,
+        });
+        throw new Error(
+          `Supabase Error (${ordResult.error.code || 'UNKNOWN'}): ${ordResult.error.message}`
+        );
+      }
+
+      // Persist any initial payments (manual Admin Add Order) into public.payments
+      if (validPayments.length > 0) {
+        let latestPayments: OrderPayment[] = [];
+        for (const p of validPayments) {
+          const saved = await paymentService.insertPayment({
+            orderUuid,
+            totalAmount: initialSummary.totalAmount,
+            payment: {
+              orderId: orderUuid,
+              amount: p.amount,
+              date: p.date || data.orderDate || new Date().toISOString().split('T')[0],
+              method: p.method || 'UPI',
+              transactionRef: p.transactionRef,
+              note: p.note,
+            },
+          });
+          latestPayments = saved.payments;
+        }
+        const synced = applySummaryToOrder(order, order.totalAmount, latestPayments);
+        order.payments = synced.order.payments;
+        order.advanceAmount = synced.summary.totalPaid;
+        order.balancePaid = 0;
+        order.paymentStatus = synced.summary.paymentStatus;
+      }
+
+      console.log(`[orderService] Order ${orderNumber} created successfully in Supabase.`);
+
+      // 2. Insert order items strictly using verified public.order_items columns
+      if (Array.isArray(data.items) && data.items.length > 0) {
+        const verifiedItemRows = buildVerifiedOrderItemRows(orderUuid, data.items);
+        const itemResult = await supabase.from('order_items').insert(verifiedItemRows);
+
+        if (itemResult.error) {
+          console.error('[orderService] Critical: order_items insert failed:', itemResult.error);
+          throw new Error(`Order created, but items could not be saved: ${itemResult.error.message}`);
+        }
+        console.log(`[orderService] Successfully persisted ${data.items.length} items to public.order_items.`);
+      }
+    }
+
+    // 3. Update local cache
+    orders.unshift(order);
+    localStorage.setItem(ORDERS_KEY, JSON.stringify(orders));
+
+    return order;
+  },
+
+  async update(id: string, changes: Partial<Order>): Promise<Order | undefined> {
+    const orders = this.getAll();
+    const idx = orders.findIndex((o) => o.id === id || o.orderNumber === id);
+    if (idx === -1) return undefined;
+
+    const nextPayments =
+      changes.payments !== undefined
+        ? getValidOrderPayments(changes.payments)
+        : getValidOrderPayments(orders[idx].payments || []);
+    const nextTotal =
+      changes.totalAmount !== undefined ? Number(changes.totalAmount) : Number(orders[idx].totalAmount);
+
+    const { order: nextOrder, summary } = applySummaryToOrder(
+      { ...orders[idx], ...changes },
+      nextTotal,
+      nextPayments
+    );
+    orders[idx] = nextOrder;
+    localStorage.setItem(ORDERS_KEY, JSON.stringify(orders));
+
+    if (isSupabaseConfigured) {
+      const orderUuid = UUID_REGEX.test(nextOrder.id) ? nextOrder.id : await this.resolveOrderUuid(id);
+      const extra: Record<string, any> = {
+        customer_name: nextOrder.customerName,
+        phone: nextOrder.mobile,
+        delivery_date: nextOrder.orderDate,
+        guest_count: nextOrder.guestCount,
+        order_status: nextOrder.status,
+        notes: packOrderNotes(nextOrder, nextOrder.notes || ''),
+      };
+      await syncOrderSummaryColumns(orderUuid, summary, extra);
+    }
+
+    return orders[idx];
+  },
+
+  updateStatus(id: string, status: OrderStatus): Promise<Order | undefined> {
+    return this.update(id, { status });
+  },
+
+  async resolveOrderUuid(orderId: string): Promise<string> {
+    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(orderId);
+    if (isUuid) return orderId;
+
+    const local = this.getById(orderId);
+    if (local && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(local.id)) {
+      return local.id;
+    }
+
+    if (isSupabaseConfigured) {
+      const { data } = await supabase
+        .from('orders')
+        .select('id')
+        .eq('order_number', orderId)
+        .maybeSingle();
+
+      if (data?.id) return data.id;
+    }
+
+    return orderId;
+  },
+
+  /**
+   * Fetches all genuine payments for a specific order directly from Supabase public.payments.
+   */
+  async getPaymentsForOrder(orderId: string): Promise<OrderPayment[]> {
+    if (!isSupabaseConfigured) {
+      const order = this.getById(orderId);
+      return order ? getValidOrderPayments(order) : [];
+    }
+
+    const orderUuid = await this.resolveOrderUuid(orderId);
+    const payments = await paymentService.fetchPaymentsForOrder(orderUuid);
+
+    const all = this.getAll();
+    const idx = all.findIndex((o) => o.id === orderId || o.orderNumber === orderId || o.id === orderUuid);
+    if (idx !== -1) {
+      all[idx] = applySummaryToOrder(all[idx], all[idx].totalAmount, payments).order;
+      localStorage.setItem(ORDERS_KEY, JSON.stringify(all));
+    }
+
+    return payments;
+  },
+
+  /**
+   * Queries live order + payment records before sensitive operations (e.g. Invoice PDF generation).
+   * Throws an explicit error if live database retrieval fails so PDF generation aborts safely.
+   */
+  async getFreshOrderWithPayments(orderId: string): Promise<{ order: Order; summary: OrderPaymentSummary }> {
+    if (!isSupabaseConfigured) {
+      const localOrder = this.getById(orderId);
+      if (!localOrder) {
+        throw new Error(`Order "${orderId}" was not found.`);
+      }
+      const validPayments = getValidOrderPayments(localOrder.payments);
+      return applySummaryToOrder(localOrder, localOrder.totalAmount, validPayments);
+    }
+
+    const isUuid = UUID_REGEX.test(orderId);
+    const { data: ordRow, error: ordErr } = await supabase
+      .from('orders')
+      .select('*')
+      .eq(isUuid ? 'id' : 'order_number', orderId)
+      .maybeSingle();
+
+    if (ordErr) {
+      throw new Error(`Failed to load latest order details from Supabase: ${ordErr.message}`);
+    }
+    if (!ordRow) {
+      throw new Error(`Order "${orderId}" was not found in Supabase.`);
+    }
+
+    const orderUuid = String(ordRow.id);
+    const freshPayments = await paymentService.fetchPaymentsForOrder(orderUuid);
+
+    const { data: itemRows } = await supabase
+      .from('order_items')
+      .select('*')
+      .eq('order_id', orderUuid);
+
+    const { order: mappedOrder, itemMeta } = mapRowToOrder(ordRow as SupabaseOrderRow);
+    const localMatch = this.getById(orderUuid) || this.getById(mappedOrder.orderNumber || orderId);
+
+    if (Array.isArray(itemRows) && itemRows.length > 0) {
+      mappedOrder.items = mergeItemMeta(
+        itemRows.map((it: any) => mapDbOrderItemRow(it)),
+        itemMeta
+      );
+    } else if (localMatch?.items?.length) {
+      mappedOrder.items = mergeItemMeta(
+        localMatch.items.map((it) => ({
+          ...it,
+          categoryId: resolveDishCategoryId(it.dishId, it.dishName, it.categoryId),
+        })),
+        itemMeta
+      );
+    }
+
+    const verified = applySummaryToOrder(mappedOrder, Number(ordRow.total_amount) || 0, freshPayments);
+
+    // Sync verified summary back to orders row if DB total/status drifted from payments table
+    const dbStatus = normalizePaymentStatus(ordRow.payment_status);
+    const dbPaid = roundCurrency(ordRow.advance_amount ?? ordRow.paid_amount ?? 0);
+    const dbBal = roundCurrency(ordRow.balance_amount ?? 0);
+    if (
+      dbStatus !== verified.summary.paymentStatus ||
+      dbPaid !== verified.summary.totalPaid ||
+      dbBal !== verified.summary.balanceDue
+    ) {
+      await syncOrderSummaryColumns(orderUuid, verified.summary).catch((syncErr) => {
+        console.warn('[orderService] Self-heal DB summary warning:', syncErr.message);
+      });
+    }
+
+    // Update localStorage cache authoritatively
+    const all = this.getAll();
+    const idx = all.findIndex((o) => o.id === orderUuid || o.orderNumber === verified.order.orderNumber);
+    if (idx !== -1) {
+      all[idx] = verified.order;
+    } else {
+      all.unshift(verified.order);
+    }
+    localStorage.setItem(ORDERS_KEY, JSON.stringify(all));
+
+    return verified;
+  },
+
+  /**
+   * Adds a verified payment into public.payments, recalculates totals, and updates public.orders
+   */
+  async addPayment(
+    orderId: string,
+    payment: Omit<OrderPayment, 'id'>,
+    currentTotalAmount?: number,
+    options?: { isSettlementConfirmation?: boolean }
+  ): Promise<{ order: Order; payments: OrderPayment[]; payment: OrderPayment }> {
+    const orderUuid = await this.resolveOrderUuid(orderId);
+    const localOrder = this.getById(orderId) || this.getById(orderUuid);
+    const totalAmt = roundCurrency(
+      currentTotalAmount !== undefined ? currentTotalAmount : localOrder?.totalAmount || 0
+    );
+
+    let freshPayments: OrderPayment[];
+    let createdPayment: OrderPayment;
+
+    if (isSupabaseConfigured) {
+      const saved = await paymentService.insertPayment({
+        orderUuid,
+        totalAmount: totalAmt,
+        payment,
+        isSettlementConfirmation: options?.isSettlementConfirmation,
+      });
+      freshPayments = saved.payments;
+      createdPayment = saved.payment;
+    } else {
+      const existingPayments = getValidOrderPayments(localOrder);
+      const validation = validatePaymentEntry({
+        amount: Number(payment.amount),
+        date: payment.date,
+        method: payment.method,
+        transactionRef: payment.transactionRef,
+        note: payment.note,
+        totalAmount: totalAmt,
+        existingPayments,
+        isSettlementConfirmation: options?.isSettlementConfirmation,
+      });
+      if (!validation.valid) {
+        throw new Error(validation.errorEn || 'Invalid payment entry.');
+      }
+      createdPayment = {
+        id: generateUuid(),
+        orderId: orderUuid,
+        amount: roundCurrency(payment.amount),
+        date: payment.date,
+        method: payment.method,
+        transactionRef: payment.transactionRef?.trim() || undefined,
+        note: payment.note?.trim() || undefined,
+        createdAt: new Date().toISOString(),
+      };
+      freshPayments = [...existingPayments, createdPayment];
+    }
+
+    const baseOrder: Order =
+      localOrder ||
+      ({
+        id: orderUuid,
+        orderNumber: orderId,
+        customerName: 'Customer',
+        mobile: '',
+        eventAddress: '',
+        orderDate: payment.date,
+        totalAmount: totalAmt,
+        advanceAmount: 0,
+        balancePaid: 0,
+        payments: [],
+        paymentStatus: 'Unpaid',
+        status: 'Pending',
+        items: [],
+        notes: '',
+        guestCount: null,
+        invoiceGenerated: false,
+        createdAt: new Date().toISOString(),
+      } as Order);
+
+    const { order: updatedOrder } = applySummaryToOrder(baseOrder, totalAmt, freshPayments);
+
+    const all = this.getAll();
+    const idx = all.findIndex((o) => o.id === orderId || o.orderNumber === orderId || o.id === orderUuid);
+    if (idx !== -1) {
+      all[idx] = { ...all[idx], ...updatedOrder };
+    } else {
+      all.unshift(updatedOrder);
+    }
+    localStorage.setItem(ORDERS_KEY, JSON.stringify(all));
+
+    return { order: updatedOrder, payments: freshPayments, payment: createdPayment };
+  },
+
+  /**
+   * Updates an existing payment in public.payments and recalculates order totals
+   */
+  async updatePayment(
+    orderId: string,
+    paymentId: string,
+    changes: Partial<OrderPayment>,
+    currentTotalAmount?: number
+  ): Promise<{ order: Order; payments: OrderPayment[] }> {
+    const orderUuid = await this.resolveOrderUuid(orderId);
+    const localOrder = this.getById(orderId) || this.getById(orderUuid);
+    const totalAmt = roundCurrency(
+      currentTotalAmount !== undefined ? currentTotalAmount : localOrder?.totalAmount || 0
+    );
+
+    let freshPayments: OrderPayment[];
+
+    if (isSupabaseConfigured) {
+      const updated = await paymentService.updatePayment({
+        orderUuid,
+        paymentId,
+        totalAmount: totalAmt,
+        changes,
+      });
+      freshPayments = updated.payments;
+    } else {
+      const existingPayments = getValidOrderPayments(localOrder);
+      const existingTarget = existingPayments.find((p) => p.id === paymentId);
+      const nextAmount = roundCurrency(
+        changes.amount !== undefined ? changes.amount : existingTarget?.amount || 0
+      );
+      const nextDate = changes.date !== undefined ? changes.date : existingTarget?.date || '';
+      const nextMethod = changes.method !== undefined ? changes.method : existingTarget?.method || 'UPI';
+      const nextRef =
+        changes.transactionRef !== undefined ? changes.transactionRef : existingTarget?.transactionRef;
+      const nextNote = changes.note !== undefined ? changes.note : existingTarget?.note;
+
+      const validation = validatePaymentEntry({
+        amount: nextAmount,
+        date: nextDate,
+        method: nextMethod,
+        transactionRef: nextRef,
+        note: nextNote,
+        totalAmount: totalAmt,
+        existingPayments,
+        editingPaymentId: paymentId,
+      });
+      if (!validation.valid) {
+        throw new Error(validation.errorEn || 'Invalid payment update.');
+      }
+
+      freshPayments = existingPayments.map((p) =>
+        p.id === paymentId
+          ? {
+              ...p,
+              amount: nextAmount,
+              date: nextDate,
+              method: nextMethod as PaymentMethod,
+              transactionRef: nextRef?.trim() || undefined,
+              note: nextNote?.trim() || undefined,
+            }
+          : p
+      );
+    }
+
+    const { order: updatedOrder } = applySummaryToOrder(localOrder!, totalAmt, freshPayments);
+
+    const all = this.getAll();
+    const idx = all.findIndex((o) => o.id === orderId || o.orderNumber === orderId || o.id === orderUuid);
+    if (idx !== -1) {
+      all[idx] = { ...all[idx], ...updatedOrder };
+      localStorage.setItem(ORDERS_KEY, JSON.stringify(all));
+    }
+
+    return { order: updatedOrder, payments: freshPayments };
+  },
+
+  /**
+   * Deletes a payment record from public.payments and recalculates order totals
+   */
+  async deletePayment(
+    orderId: string,
+    paymentId: string,
+    currentTotalAmount?: number
+  ): Promise<{ order: Order; payments: OrderPayment[] }> {
+    const orderUuid = await this.resolveOrderUuid(orderId);
+    const localOrder = this.getById(orderId) || this.getById(orderUuid);
+    const totalAmt = roundCurrency(
+      currentTotalAmount !== undefined ? currentTotalAmount : localOrder?.totalAmount || 0
+    );
+
+    const freshPayments = isSupabaseConfigured
+      ? (
+          await paymentService.deletePayment({
+            orderUuid,
+            paymentId,
+            totalAmount: totalAmt,
+          })
+        ).payments
+      : getValidOrderPayments(localOrder?.payments).filter((p) => p.id !== paymentId);
+
+    const { order: updatedOrder } = applySummaryToOrder(localOrder!, totalAmt, freshPayments);
+
+    const all = this.getAll();
+    const idx = all.findIndex((o) => o.id === orderId || o.orderNumber === orderId || o.id === orderUuid);
+    if (idx !== -1) {
+      all[idx] = { ...all[idx], ...updatedOrder };
+      localStorage.setItem(ORDERS_KEY, JSON.stringify(all));
+    }
+
+    return { order: updatedOrder, payments: freshPayments };
+  },
+
+  /**
+   * Explicitly synchronizes and persists a validated Payment Status without fabricating payments.
+   */
+  async syncOrderPaymentStatus(
+    orderId: string,
+    expectedStatus: PaymentStatus,
+    currentTotalAmount?: number
+  ): Promise<Order> {
+    const orderUuid = await this.resolveOrderUuid(orderId);
+    const payments = isSupabaseConfigured
+      ? await paymentService.fetchPaymentsForOrder(orderUuid)
+      : getValidOrderPayments(this.getById(orderId) || this.getById(orderUuid));
+
+    const localOrder = this.getById(orderId) || this.getById(orderUuid);
+    const totalAmt = roundCurrency(
+      currentTotalAmount !== undefined ? currentTotalAmount : localOrder?.totalAmount || 0
+    );
+    const summary = calculateOrderPaymentSummary(totalAmt, payments);
+    const requestedCanonical = normalizePaymentStatus(expectedStatus);
+
+    if (summary.paymentStatus !== requestedCanonical) {
+      throw new Error(
+        `Payment status "${requestedCanonical}" does not match actual recorded payments (Paid: ₹${summary.totalPaid}, Total: ₹${summary.totalAmount}).`
+      );
+    }
+
+    const updatedOrder = applySummaryToOrder(localOrder!, totalAmt, payments).order;
+
+    if (isSupabaseConfigured) {
+      await syncOrderSummaryColumns(orderUuid, summary);
+    }
+
+    const all = this.getAll();
+    const idx = all.findIndex((o) => o.id === orderId || o.orderNumber === orderId || o.id === orderUuid);
+    if (idx !== -1) {
+      all[idx] = updatedOrder;
+      localStorage.setItem(ORDERS_KEY, JSON.stringify(all));
+    }
+
+    return updatedOrder;
+  },
+
+  /**
+   * Updates Total Amount, item-wise quantities/units, catering location/address, and notes
+   * in Supabase while strictly preserving all existing payment history records
+   */
+  async updateOrderTotalAndDetails(
+    orderId: string,
+    data: {
+      totalAmount: number;
+      status?: OrderStatus;
+      notes?: string;
+      adminNotes?: string;
+      items?: Order['items'];
+      cateringLocation?: string;
+      eventAddress?: string;
+      city?: string;
+      pinCode?: string;
+      landmark?: string;
+      eventType?: string;
+    }
+  ): Promise<Order> {
+    const totalAmt = roundCurrency(data.totalAmount);
+    if (isNaN(totalAmt) || totalAmt < 0) {
+      throw new Error('Total amount must be ₹0 or greater.');
+    }
+
+    // Validate item-wise quantities (preserve null/undefined if unset; block negative or 0 inputs)
+    if (Array.isArray(data.items)) {
+      for (const item of data.items) {
+        if (item.quantity !== undefined && item.quantity !== null) {
+          const num = Number(item.quantity);
+          if (!Number.isFinite(num) || num <= 0) {
+            throw new Error(
+              `Invalid quantity for "${item.dishName}". Enter a value greater than 0 or leave blank if not specified.`
+            );
+          }
+        }
+      }
+    }
+
+    const orderUuid = await this.resolveOrderUuid(orderId);
+    const cleanInputNotes = (data.notes ?? '').replace(/\r\n/g, '\n').trim();
+    const cleanInputAdminNotes = (data.adminNotes ?? '').replace(/\r\n/g, '\n').trim();
+
+    let freshPayments: OrderPayment[];
+    let freshOrderRow: SupabaseOrderRow | null = null;
+    let existingDbItemRows: Array<{ id?: string }> = [];
+
+    if (isSupabaseConfigured) {
+      const { data: ordRow, error: ordErr } = await supabase
+        .from('orders')
+        .select('*')
+        .eq('id', orderUuid)
+        .maybeSingle();
+
+      if (ordErr) {
+        console.error('[orderService] Failed to load order before saving:', ordErr);
+        throw new Error(`Unable to verify order record in Supabase: ${ordErr.message}`);
+      }
+      if (!ordRow) {
+        throw new Error(`Order record (${orderId}) was not found in Supabase.`);
+      }
+      freshOrderRow = ordRow as SupabaseOrderRow;
+      freshPayments = await paymentService.fetchPaymentsForOrder(orderUuid);
+
+      const { data: dbItems } = await supabase
+        .from('order_items')
+        .select('*')
+        .eq('order_id', orderUuid);
+      if (Array.isArray(dbItems)) {
+        existingDbItemRows = dbItems;
+      }
+    } else {
+      freshPayments = await this.getPaymentsForOrder(orderUuid);
+    }
+
+    const mappedFresh = freshOrderRow
+      ? mapRowToOrder(freshOrderRow)
+      : null;
+    const existingOrder = mappedFresh
+      ? mappedFresh.order
+      : this.getById(orderId) || this.getById(orderUuid);
+    const existingItemMeta = mappedFresh?.itemMeta || [];
+
+    const baseOrder: Order = existingOrder || {
+      id: orderUuid,
+      orderNumber: orderId,
+      customerName: 'Customer',
+      mobile: '',
+      eventAddress: '',
+      orderDate: new Date().toISOString().split('T')[0],
+      totalAmount: totalAmt,
+      advanceAmount: 0,
+      balancePaid: 0,
+      payments: [],
+      paymentStatus: 'Unpaid',
+      status: data.status || 'Pending',
+      items: [],
+      notes: cleanInputNotes,
+      adminNotes: cleanInputAdminNotes || undefined,
+      guestCount: null,
+      invoiceGenerated: false,
+      createdAt: new Date().toISOString(),
+    };
+
+    const existingLocalItems = (this.getById(orderUuid) || this.getById(orderId))?.items;
+    if (existingDbItemRows.length > 0) {
+      baseOrder.items = mergeItemMeta(
+        existingDbItemRows.map((it) => mapDbOrderItemRow(it)),
+        existingItemMeta
+      );
+    } else if ((!baseOrder.items || baseOrder.items.length === 0) && existingLocalItems?.length) {
+      baseOrder.items = existingLocalItems;
+    }
+
+    const nextItems: Order['items'] = Array.isArray(data.items)
+      ? data.items.map((it) => ({
+          ...it,
+          categoryId: resolveDishCategoryId(it.dishId, it.dishName, it.categoryId),
+          quantity:
+            it.quantity !== undefined && it.quantity !== null && Number(it.quantity) > 0
+              ? Math.round(Number(it.quantity) * 1000) / 1000
+              : undefined,
+          unit: it.unit || undefined,
+        }))
+      : baseOrder.items;
+
+    const nextCateringLocation =
+      data.cateringLocation !== undefined
+        ? data.cateringLocation.trim() || undefined
+        : baseOrder.cateringLocation;
+    const nextEventAddress =
+      data.eventAddress !== undefined ? data.eventAddress.trim() : baseOrder.eventAddress;
+    const nextCity =
+      data.city !== undefined ? data.city.trim() || undefined : baseOrder.city;
+    const nextPinCode =
+      data.pinCode !== undefined ? data.pinCode.trim() || undefined : baseOrder.pinCode;
+    const nextLandmark =
+      data.landmark !== undefined ? data.landmark.trim() || undefined : baseOrder.landmark;
+    const nextEventType =
+      data.eventType !== undefined ? data.eventType.trim() || undefined : baseOrder.eventType;
+    const nextAdminNotes =
+      data.adminNotes !== undefined ? cleanInputAdminNotes || undefined : baseOrder.adminNotes;
+
+    const cleanNoteText = data.notes !== undefined ? cleanInputNotes : baseOrder.notes || '';
+    const combinedNotes = packOrderNotes(
+      {
+        cateringLocation: nextCateringLocation,
+        eventAddress: nextEventAddress,
+        city: nextCity,
+        pinCode: nextPinCode,
+        landmark: nextLandmark,
+        eventType: nextEventType,
+        orderSource: baseOrder.orderSource || 'Website',
+        deliveryTime: baseOrder.deliveryTime,
+        alternativeMobile: baseOrder.alternativeMobile,
+        adminNotes: nextAdminNotes,
+        kitchenSheetStatus: baseOrder.kitchenSheetStatus,
+        items: nextItems,
+      },
+      cleanNoteText
+    );
+
+    const nextFoodQuantities = Array.isArray(data.items)
+      ? nextItems
+          .filter((it) => it.quantity !== undefined && it.quantity !== null && it.quantity > 0)
+          .map((it) => ({
+            dishId: it.dishId,
+            dishName: it.dishName,
+            quantity: Number(it.quantity),
+            unit: it.unit || 'Pieces',
+            note: it.notes,
+          }))
+      : baseOrder.foodQuantities;
+
+    const preSave = applySummaryToOrder(
+      {
+        ...baseOrder,
+        status: data.status ?? baseOrder.status,
+        cateringLocation: nextCateringLocation,
+        eventAddress: nextEventAddress,
+        city: nextCity,
+        pinCode: nextPinCode,
+        landmark: nextLandmark,
+        eventType: nextEventType,
+        items: nextItems,
+        foodQuantities: nextFoodQuantities,
+        notes: cleanNoteText,
+        adminNotes: nextAdminNotes,
+      },
+      totalAmt,
+      freshPayments
+    );
+
+    let finalOrder = preSave.order;
+
+    if (isSupabaseConfigured) {
+      const firstQuantifiedItem = nextItems.find(
+        (it) => it.quantity !== undefined && it.quantity !== null && Number(it.quantity) > 0
+      );
+      const extra: Record<string, any> = {
+        notes: combinedNotes,
+      };
+      if (data.status) {
+        extra.order_status = data.status;
+      }
+      if (Array.isArray(data.items)) {
+        extra.food_quantity = firstQuantifiedItem ? Number(firstQuantifiedItem.quantity) : null;
+        extra.quantity_unit = firstQuantifiedItem?.unit || null;
+      }
+
+      const savedDbRow = await syncOrderSummaryColumns(orderUuid, preSave.summary, extra);
+
+      // Persist updated item-wise quantities/units strictly with verified public.order_items columns
+      if (Array.isArray(data.items)) {
+        const oldRowIds = existingDbItemRows.map((r) => r.id).filter(Boolean) as string[];
+        if (nextItems.length > 0) {
+          const itemRowsToInsert = buildVerifiedOrderItemRows(orderUuid, nextItems);
+          const insertRes = await supabase.from('order_items').insert(itemRowsToInsert);
+          if (insertRes.error) {
+            throw new Error(`Failed to update ordered food items: ${insertRes.error.message}`);
+          }
+        }
+        if (oldRowIds.length > 0) {
+          const { error: delErr } = await supabase.from('order_items').delete().in('id', oldRowIds);
+          if (delErr) {
+            console.warn('[orderService] Cleanup of replaced order_items rows:', delErr.message);
+          }
+        }
+      }
+
+      if (savedDbRow) {
+        const mappedSaved = mapRowToOrder(savedDbRow as SupabaseOrderRow).order;
+        mappedSaved.items = nextItems;
+        if (nextFoodQuantities) mappedSaved.foodQuantities = nextFoodQuantities;
+        if (data.adminNotes !== undefined) {
+          mappedSaved.adminNotes = cleanInputAdminNotes || undefined;
+        }
+        finalOrder = applySummaryToOrder(mappedSaved, mappedSaved.totalAmount, freshPayments).order;
+      }
+    }
+
+    const all = this.getAll();
+    const idx = all.findIndex(
+      (o) => o.id === orderId || o.orderNumber === orderId || o.id === orderUuid
+    );
+    if (idx !== -1) {
+      all[idx] = { ...all[idx], ...finalOrder };
+    } else {
+      all.unshift(finalOrder);
+    }
+    localStorage.setItem(ORDERS_KEY, JSON.stringify(all));
+
+    return finalOrder;
+  },
+
+  async markInvoiceGenerated(id: string): Promise<Order | undefined> {
+    const orders = this.getAll();
+    const idx = orders.findIndex((o) => o.id === id || o.orderNumber === id);
+    if (idx === -1) return undefined;
+    orders[idx] = { ...orders[idx], invoiceGenerated: true };
+    localStorage.setItem(ORDERS_KEY, JSON.stringify(orders));
+    return orders[idx];
+  },
+
+  async delete(id: string): Promise<void> {
+    const orders = this.getAll().filter((o) => o.id !== id && o.orderNumber !== id);
+    localStorage.setItem(ORDERS_KEY, JSON.stringify(orders));
+
+    if (isSupabaseConfigured) {
+      const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id);
+      if (isUuid) {
+        await supabase.from('payments').delete().eq('order_id', id);
+        await supabase.from('order_items').delete().eq('order_id', id);
+        await supabase.from('orders').delete().eq('id', id);
+      } else {
+        const { data } = await supabase.from('orders').select('id').eq('order_number', id).maybeSingle();
+        if (data && data.id) {
+          await supabase.from('payments').delete().eq('order_id', data.id);
+          await supabase.from('order_items').delete().eq('order_id', data.id);
+          await supabase.from('orders').delete().eq('id', data.id);
+        } else {
+          await supabase.from('orders').delete().eq('order_number', id);
+        }
+      }
+    }
+  },
+
+  /**
+   * Safe idempotent migration of local storage orders into Supabase
+   */
+  async migrateExistingOrdersToSupabase(): Promise<{ migrated: number; errors: string[] }> {
+    if (!isSupabaseConfigured) return { migrated: 0, errors: ['Supabase not configured'] };
+
+    const localOrders = this.getAll();
+    const result = { migrated: 0, errors: [] as string[] };
+
+    try {
+      const { data: dbOrders } = await supabase.from('orders').select('id, order_number');
+      const existingOrderNumbers = new Set(
+        (dbOrders || []).map((o) => o.order_number).filter(Boolean)
+      );
+      const existingIds = new Set((dbOrders || []).map((o) => o.id));
+
+      for (const order of localOrders) {
+        const orderNum = order.orderNumber || (order.id.startsWith('ORD-') ? order.id : null);
+        if (orderNum && existingOrderNumbers.has(orderNum)) {
+          continue; // Already migrated
+        }
+        if (existingIds.has(order.id)) {
+          continue; // Already migrated
+        }
+
+        try {
+          const orderUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(order.id)
+            ? order.id
+            : generateUuid();
+          const targetNum = orderNum || `ORD-${String(result.migrated + 1).padStart(4, '0')}`;
+
+          const combinedNotes = `[Address: ${order.eventAddress || 'Not specified'}] [Event: ${order.eventType || 'Catering'}] [Source: ${order.orderSource || 'Website'}] ${order.notes || ''}`.trim();
+
+          const summary = calculateOrderPaymentSummary(order.totalAmount, order.payments);
+          const basePayload = {
+            id: orderUuid,
+            order_number: targetNum,
+            customer_name: order.customerName,
+            phone: order.mobile,
+            delivery_date: order.orderDate,
+            order_status: order.status || 'Pending',
+            advance_amount: summary.totalPaid,
+            balance_amount: summary.balanceDue,
+            total_amount: summary.totalAmount,
+            guest_count: order.guestCount,
+            notes: combinedNotes,
+            payment_status: summary.paymentStatus,
+          };
+
+          const { error: ordErr } = await supabase.from('orders').insert(basePayload);
+          if (ordErr) {
+            result.errors.push(`Order ${targetNum}: ${ordErr.message}`);
+            continue;
+          }
+
+          if (Array.isArray(order.items) && order.items.length > 0) {
+            const itemRows = order.items.map((it) => ({
+              order_id: orderUuid,
+              dish_id: null,
+              dish_name: it.dishName,
+              quantity: it.quantity || null,
+              unit: it.unit || 'Portions',
+              price: it.price || 0,
+            }));
+            await supabase.from('order_items').insert(itemRows);
+          }
+
+          result.migrated++;
+        } catch (err: any) {
+          result.errors.push(`Order ${order.id}: ${err.message}`);
+        }
+      }
+    } catch (err: any) {
+      result.errors.push(`Migration query failed: ${err.message}`);
+    }
+
+    return result;
+  },
+};
+
+// Background initial sync
+if (typeof window !== 'undefined' && isSupabaseConfigured) {
+  setTimeout(() => {
+    orderService.syncFromSupabase().catch(() => {});
+  }, 1200);
+}

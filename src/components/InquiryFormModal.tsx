@@ -4,7 +4,6 @@ import { useCart } from '../context/CartContext';
 import { useLanguage } from '../context/LanguageContext';
 import { generateWhatsAppLink } from '../utils/whatsapp';
 import { orderService } from '../services/orderService';
-import { customerService } from '../services/customerService';
 import { messageService } from '../services/messageService';
 import type { OrderItem } from '../types/admin';
 import { isNormalMeals, NORMAL_MEALS_DEFAULT_ITEMS } from '../data/normalMeals';
@@ -120,15 +119,7 @@ export const InquiryFormModal: React.FC<InquiryFormModalProps> = ({ isOpen, onCl
       const normalMealItem = cartItems.find((i) => isNormalMeals(i.id) || isNormalMeals(i.name));
       const effectiveGuestCount = guestCount ?? (normalMealItem?.plateQuantity || null);
 
-      const customer = customerService.findOrCreateFromOrder({
-        customerName: formData.name.trim(),
-        mobile: formData.phone.replace(/\s/g, ''),
-        notes: formData.notes.trim() || undefined,
-        preferredLanguage: isTa ? 'ta' : 'en',
-      });
-
       const order = await orderService.create({
-        customerId: customer.id,
         customerName: formData.name.trim(),
         mobile: formData.phone.replace(/\s/g, ''),
         orderSource: 'Website',

@@ -384,7 +384,7 @@ export const AdminLeads: React.FC<AdminLeadsProps> = ({ onNavigateToOrders }) =>
       await leadService.addDiscussion(convertingLead.id, {
         date: new Date().toISOString().split('T')[0],
         time: new Date().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' }),
-        discussionDetails: `Successfully converted lead to Order #${newOrder.id} for ₹${newOrder.totalAmount?.toLocaleString('en-IN') || 0}.`,
+        discussionDetails: `Successfully converted lead to Order #${newOrder.orderNumber || newOrder.id} for ₹${newOrder.totalAmount?.toLocaleString('en-IN') || 0}.`,
         agreedNextAction: 'Order confirmed and placed into system.',
       });
       setConvertingLead(null);

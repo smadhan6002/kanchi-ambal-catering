@@ -21,6 +21,7 @@ import {
 } from './paymentService';
 import { dishService } from './dishService';
 import { resolveDishCategoryId } from '../utils/foodLocalization';
+import { customerService, isValidUuid } from './customerService';
 
 const unavailableOrderRpcs = new Set<string>();
 
@@ -30,6 +31,21 @@ const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12
 
 function getCounter(): number {
   return parseInt(localStorage.getItem(ORDER_COUNTER_KEY) || '0', 10);
+}
+
+function persistOrderCounter(orderNumber?: string): void {
+  const m = String(orderNumber || '').match(/^ORD-(\d+)$/i);
+  if (!m) return;
+  const parsed = parseInt(m[1], 10);
+  if (Number.isNaN(parsed)) return;
+  try {
+    const current = getCounter();
+    if (parsed > current) {
+      localStorage.setItem(ORDER_COUNTER_KEY, String(parsed));
+    }
+  } catch {
+    // ignore storage errors
+  }
 }
 
 function generateOrderId(existingOrders: Order[] = []): string {
@@ -52,7 +68,6 @@ function generateOrderId(existingOrders: Order[] = []): string {
     candidate = `ORD-${String(next).padStart(4, '0')}`;
   }
 
-  localStorage.setItem(ORDER_COUNTER_KEY, String(next));
   return candidate;
 }
 
@@ -339,7 +354,8 @@ function buildVerifiedOrderItemRows(orderUuid: string, items: Order['items']): A
         : null;
     const unitPrice = it.price !== undefined && it.price !== null && Number(it.price) > 0 ? Number(it.price) : 0;
     const subtotal = qty !== null && unitPrice > 0 ? roundCurrency(qty * unitPrice) : 0;
-    const safeDishId = dishService.hasSupabaseDishId(it.dishId) ? it.dishId : null;
+    const safeDishId =
+      isValidUuid(it.dishId) && dishService.hasSupabaseDishId(it.dishId) ? it.dishId : null;
     return {
       order_id: orderUuid,
       dish_id: safeDishId,
@@ -445,7 +461,7 @@ function mapOrderToRow(order: Order, orderUuid: string, orderNumber: string): Re
   return {
     id: orderUuid,
     order_number: orderNumber,
-    customer_id: order.customerId || null,
+    customer_id: order.customerId && isValidUuid(order.customerId) ? order.customerId : null,
     customer_name: order.customerName,
     phone: order.mobile,
     delivery_date: order.orderDate,
@@ -476,6 +492,83 @@ function mapDbOrderItemRow(it: any): Order['items'][number] {
     notes: it.notes || undefined,
     price: it.price !== undefined && it.price !== null ? Number(it.price) : undefined,
   };
+}
+
+function isUniqueOrderNumberError(
+  error: { code?: string; message?: string; details?: string } | null | undefined
+): boolean {
+  if (!error) return false;
+  const code = String(error.code || '');
+  const msg = `${error.message || ''} ${error.details || ''}`.toLowerCase();
+  return code === '23505' || msg.includes('duplicate key') || msg.includes('unique constraint') || msg.includes('409');
+}
+
+function formatSupabaseError(
+  prefix: string,
+  err: { code?: string; message?: string; details?: string; hint?: string } | null | undefined
+): Error {
+  if (!err) return new Error(prefix);
+  const codePart = err.code ? ` (${err.code})` : '';
+  const detailsPart = err.details ? ` — ${err.details}` : '';
+  const hintPart = err.hint ? ` [Hint: ${err.hint}]` : '';
+  return new Error(`${prefix}${codePart}: ${err.message || 'Database error'}${detailsPart}${hintPart}`);
+}
+
+async function fetchDbOrderNumbers(): Promise<string[]> {
+  if (!isSupabaseConfigured || !(await hasAuthenticatedSession())) return [];
+  try {
+    const { data, error } = await supabase.from('orders').select('order_number');
+    if (error || !Array.isArray(data)) return [];
+    return data.map((r) => String(r.order_number || '')).filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+function computeNextOrderNumberFromPool(existingOrders: Order[], extraNumbers: string[] = [], offset = 0): string {
+  let maxSeq = getCounter();
+  const candidates: string[] = [...extraNumbers];
+  existingOrders.forEach((o) => {
+    if (o.orderNumber) candidates.push(o.orderNumber);
+    if (o.id) candidates.push(o.id);
+  });
+
+  for (const c of candidates) {
+    const m = String(c || '').match(/^ORD-(\d+)$/i);
+    if (m) {
+      const parsed = parseInt(m[1], 10);
+      if (!Number.isNaN(parsed) && parsed > maxSeq) maxSeq = parsed;
+    }
+  }
+
+  const next = maxSeq + 1 + offset;
+  return `ORD-${String(next).padStart(4, '0')}`;
+}
+
+export interface CreateManualOrderInput {
+  customerId?: string;
+  customerName: string;
+  mobile: string;
+  alternativeMobile?: string;
+  preferredLanguage?: 'en' | 'ta';
+  orderSource: Order['orderSource'];
+  cateringLocation?: string;
+  eventAddress: string;
+  city?: string;
+  pinCode?: string;
+  landmark?: string;
+  eventType?: string;
+  orderDate: string;
+  deliveryTime?: string;
+  guestCount: number | null;
+  items: Order['items'];
+  foodQuantities?: Order['foodQuantities'];
+  totalAmount: number;
+  payments?: Array<Omit<OrderPayment, 'id'>>;
+  status: OrderStatus;
+  notes: string;
+  adminNotes?: string;
+  simulateFailureAfterOrderInsert?: boolean; // Optional diagnostic flag
 }
 
 export const orderService = {
@@ -581,16 +674,408 @@ export const orderService = {
     return this.getAll().find((o) => o.id === id || o.orderNumber === id);
   },
 
+  /**
+   * Transactional Admin Manual Order creation with automatic customer linking/creation,
+   * multi-payment persistence, conflict-safe numbering, and compensating rollback on failure.
+   */
+  async createManualOrder(input: CreateManualOrderInput): Promise<Order> {
+    const cleanName = input.customerName.trim();
+    const normMobile = input.mobile.replace(/\D/g, '').slice(-10);
+    if (!cleanName) throw new Error('Customer Name is required.');
+    if (normMobile.length < 10) throw new Error('A valid 10-digit mobile number is required.');
+    if (!input.orderDate) throw new Error('Delivery / Function Date is required.');
+    if (!Array.isArray(input.items) || input.items.length === 0) {
+      throw new Error('Please select at least one dish.');
+    }
+
+    for (const item of input.items) {
+      if (item.quantity === undefined || item.quantity === null || Number(item.quantity) <= 0 || !Number.isFinite(Number(item.quantity))) {
+        throw new Error(`Please enter a valid positive quantity for "${item.dishName}".`);
+      }
+    }
+
+    const cleanTotal = roundCurrency(input.totalAmount);
+    if (isNaN(cleanTotal) || cleanTotal < 0) {
+      throw new Error('Total Amount must be ₹0 or greater.');
+    }
+
+    const paymentEntries = (input.payments || [])
+      .filter((p) => p && roundCurrency(p.amount) > 0)
+      .map((p) => ({
+        ...p,
+        amount: roundCurrency(p.amount),
+        date: p.date || new Date().toISOString().split('T')[0],
+        method: p.method || 'UPI',
+      }));
+
+    // Validate all payment entries sequentially before any DB mutation
+    const simulatedRunning: OrderPayment[] = [];
+    for (const p of paymentEntries) {
+      const check = validatePaymentEntry({
+        amount: p.amount,
+        date: p.date,
+        method: p.method,
+        transactionRef: p.transactionRef,
+        note: p.note,
+        totalAmount: cleanTotal,
+        existingPayments: simulatedRunning,
+      });
+      if (!check.valid) {
+        throw new Error(check.errorEn || 'Invalid initial payment entry.');
+      }
+      simulatedRunning.push({ ...p, id: `sim-${simulatedRunning.length}` });
+    }
+
+    const normalizedItems: Order['items'] = input.items.map((it) => ({
+      ...it,
+      categoryId: resolveDishCategoryId(it.dishId, it.dishName, it.categoryId),
+      quantity: Math.round(Number(it.quantity) * 1000) / 1000,
+      unit: it.unit || 'Pieces',
+      notes: it.notes?.trim() || undefined,
+    }));
+
+    const combinedAddress = [
+      input.cateringLocation?.trim(),
+      input.eventAddress?.trim(),
+      input.city?.trim(),
+      input.pinCode?.trim(),
+    ]
+      .filter(Boolean)
+      .join(', ');
+
+    if (isSupabaseConfigured) {
+      if (!(await hasAuthenticatedSession())) {
+        throw new Error('Admin session expired or unauthorized. Please sign in again before saving the order.');
+      }
+
+      const packedNotes = packOrderNotes(
+        {
+          cateringLocation: input.cateringLocation,
+          eventAddress: input.eventAddress,
+          city: input.city,
+          pinCode: input.pinCode,
+          landmark: input.landmark,
+          eventType: input.eventType,
+          orderSource: input.orderSource || 'Phone Call',
+          deliveryTime: input.deliveryTime,
+          alternativeMobile: input.alternativeMobile,
+          adminNotes: input.adminNotes,
+          kitchenSheetStatus: 'Not Prepared',
+          items: normalizedItems,
+        },
+        input.notes || ''
+      );
+
+      // 1. Try single-transaction atomic PostgreSQL RPC when deployed (`create_manual_order`)
+      if (!input.simulateFailureAfterOrderInsert && !unavailableOrderRpcs.has('create_manual_order')) {
+        try {
+          const rpcPayload = {
+            customer_id: input.customerId && isValidUuid(input.customerId) ? input.customerId : null,
+            customer_name: cleanName,
+            phone: normMobile,
+            alternative_mobile: input.alternativeMobile || null,
+            preferred_language: input.preferredLanguage || 'ta',
+            order_source: input.orderSource || 'Phone Call',
+            catering_location: input.cateringLocation?.trim() || null,
+            event_address: input.eventAddress?.trim() || null,
+            city: input.city?.trim() || null,
+            pin_code: input.pinCode?.trim() || null,
+            landmark: input.landmark?.trim() || null,
+            event_type: input.eventType?.trim() || null,
+            delivery_date: input.orderDate,
+            guest_count: input.guestCount ?? null,
+            order_status: input.status || 'Confirmed',
+            total_amount: cleanTotal,
+            notes: packedNotes,
+            items: normalizedItems.map((it) => ({
+              dish_id: isValidUuid(it.dishId) && dishService.hasSupabaseDishId(it.dishId) ? it.dishId : null,
+              dish_name: it.dishName,
+              category_id: it.categoryId,
+              quantity: it.quantity,
+              unit: it.unit || null,
+              notes: it.notes || null,
+              price: it.price || 0,
+            })),
+            payments: paymentEntries.map((p) => ({
+              amount: p.amount,
+              method: p.method,
+              date: `${p.date}T00:00:00.000Z`,
+              transaction_reference: p.transactionRef?.trim() || null,
+              note: p.note?.trim() || null,
+            })),
+          };
+
+          const { data: rpcRes, error: rpcErr } = await supabase.rpc('create_manual_order', {
+            payload: rpcPayload,
+          });
+
+          if (!rpcErr && rpcRes && rpcRes.success && rpcRes.order_id) {
+            const [{ order: freshOrder }] = await Promise.all([
+              this.getFreshOrderWithPayments(String(rpcRes.order_id)),
+              customerService.syncFromSupabase().catch(() => []),
+            ]);
+            return freshOrder;
+          }
+
+          if (rpcErr) {
+            if (
+              rpcErr.code === 'PGRST202' ||
+              rpcErr.code === '42883' ||
+              String(rpcErr.message || '').includes('Could not find the function')
+            ) {
+              unavailableOrderRpcs.add('create_manual_order');
+              console.warn('[orderService] create_manual_order RPC not yet deployed; executing compensated transactional save.');
+            } else {
+              console.error('[orderService] create_manual_order RPC failed:', {
+                code: rpcErr.code,
+                message: rpcErr.message,
+                details: rpcErr.details,
+                hint: rpcErr.hint,
+              });
+              throw formatSupabaseError('Failed to save manual order', rpcErr);
+            }
+          }
+        } catch (rpcEx: any) {
+          if (!unavailableOrderRpcs.has('create_manual_order')) {
+            throw rpcEx instanceof Error ? rpcEx : new Error(String(rpcEx));
+          }
+        }
+      }
+
+      // 2. Compensated transactional save (Customer UUID -> Order -> Items -> Payments)
+      let resolvedCustRes: { customer: ReturnType<typeof customerService.getAll>[number]; wasCreated: boolean } | null = null;
+      let insertedOrderUuid: string | null = null;
+      let insertedOrderItems = false;
+
+      try {
+        resolvedCustRes = await customerService.resolveCustomerForOrderAsync({
+          customerId: input.customerId,
+          customerName: cleanName,
+          mobile: normMobile,
+          alternativeMobile: input.alternativeMobile,
+          address: combinedAddress || undefined,
+          preferredLanguage: input.preferredLanguage || 'ta',
+        });
+
+        const localOrders = this.getAll();
+        const dbNumbers = await fetchDbOrderNumbers();
+        const nowIso = new Date().toISOString();
+        const orderUuid = generateUuid();
+
+        let savedOrderNumber = '';
+        let createdOrderObj: Order | null = null;
+        let lastOrderErr: any = null;
+
+        for (let attempt = 0; attempt < 5; attempt++) {
+          const candidateNum = computeNextOrderNumberFromPool(localOrders, dbNumbers, attempt);
+          const draftOrder: Order = {
+            id: orderUuid,
+            orderNumber: candidateNum,
+            customerId: resolvedCustRes.customer.id,
+            customerName: cleanName,
+            mobile: normMobile,
+            alternativeMobile: input.alternativeMobile?.trim() || undefined,
+            orderSource: input.orderSource || 'Phone Call',
+            cateringLocation: input.cateringLocation?.trim() || undefined,
+            eventAddress: input.eventAddress?.trim() || '',
+            city: input.city?.trim() || undefined,
+            pinCode: input.pinCode?.trim() || undefined,
+            landmark: input.landmark?.trim() || undefined,
+            eventType: input.eventType?.trim() || undefined,
+            orderDate: input.orderDate,
+            deliveryTime: input.deliveryTime?.trim() || undefined,
+            guestCount: input.guestCount ?? null,
+            items: normalizedItems,
+            foodQuantities: input.foodQuantities,
+            totalAmount: cleanTotal,
+            advanceAmount: 0,
+            balancePaid: 0,
+            payments: [],
+            paymentStatus: 'Unpaid',
+            status: input.status || 'Confirmed',
+            kitchenSheetStatus: 'Not Prepared',
+            notes: input.notes.trim(),
+            adminNotes: input.adminNotes?.trim() || undefined,
+            createdAt: nowIso,
+            invoiceGenerated: false,
+          };
+
+          const row = mapOrderToRow(draftOrder, orderUuid, candidateNum);
+          const { data: ordData, error: ordErr } = await supabase
+            .from('orders')
+            .insert(row)
+            .select('id, order_number')
+            .single();
+
+          if (!ordErr && ordData) {
+            insertedOrderUuid = String(ordData.id);
+            savedOrderNumber = String(ordData.order_number || candidateNum);
+            createdOrderObj = { ...draftOrder, id: insertedOrderUuid, orderNumber: savedOrderNumber };
+            lastOrderErr = null;
+            break;
+          }
+
+          lastOrderErr = ordErr;
+          if (isUniqueOrderNumberError(ordErr)) {
+            console.warn(`[orderService] Order number ${candidateNum} conflicted (409), retrying sequence...`);
+            dbNumbers.push(candidateNum);
+            continue;
+          }
+          break;
+        }
+
+        if (lastOrderErr || !insertedOrderUuid || !createdOrderObj) {
+          console.error('[orderService] Manual order insert failed:', {
+            code: lastOrderErr?.code,
+            message: lastOrderErr?.message,
+            details: lastOrderErr?.details,
+            hint: lastOrderErr?.hint,
+          });
+          throw formatSupabaseError('Failed to save order in Supabase', lastOrderErr);
+        }
+
+        if (input.simulateFailureAfterOrderInsert) {
+          throw new Error('Simulated order_items persistence failure for atomicity check.');
+        }
+
+        // Insert order items strictly with verified schema columns
+        const itemRows = buildVerifiedOrderItemRows(insertedOrderUuid, normalizedItems);
+        const itemRes = await supabase.from('order_items').insert(itemRows);
+        if (itemRes.error) {
+          console.error('[orderService] Manual order items insert failed:', {
+            code: itemRes.error.code,
+            message: itemRes.error.message,
+            details: itemRes.error.details,
+            hint: itemRes.error.hint,
+          });
+          throw formatSupabaseError('Order items could not be saved in Supabase', itemRes.error);
+        }
+        insertedOrderItems = true;
+
+        // Insert initial payments into public.payments and update order summary
+        let latestPayments: OrderPayment[] = [];
+        for (const p of paymentEntries) {
+          const savedPay = await paymentService.insertPayment({
+            orderUuid: insertedOrderUuid,
+            totalAmount: cleanTotal,
+            payment: {
+              orderId: insertedOrderUuid,
+              amount: p.amount,
+              date: p.date,
+              method: p.method,
+              transactionRef: p.transactionRef,
+              note: p.note,
+            },
+          });
+          latestPayments = savedPay.payments;
+        }
+
+        const finalizedOrder = applySummaryToOrder(createdOrderObj, cleanTotal, latestPayments).order;
+
+        // Commit both customer & order caches ONLY after full Supabase confirmation
+        customerService.commitToLocalCache(resolvedCustRes.customer);
+        persistOrderCounter(finalizedOrder.orderNumber);
+        const updatedOrders = [
+          finalizedOrder,
+          ...localOrders.filter((o) => o.id !== finalizedOrder.id),
+        ];
+        localStorage.setItem(ORDERS_KEY, JSON.stringify(updatedOrders));
+
+        return finalizedOrder;
+      } catch (err) {
+        // Compensating rollback so NO partial customer, order, item, or payment records remain
+        if (insertedOrderUuid) {
+          try { await supabase.from('payments').delete().eq('order_id', insertedOrderUuid); } catch {}
+          if (insertedOrderItems) {
+            try { await supabase.from('order_items').delete().eq('order_id', insertedOrderUuid); } catch {}
+          }
+          try { await supabase.from('orders').delete().eq('id', insertedOrderUuid); } catch {}
+        }
+        if (resolvedCustRes?.wasCreated) {
+          try { await customerService.rollbackCreatedCustomerAsync(resolvedCustRes.customer.id); } catch {}
+        }
+        throw err;
+      }
+    }
+
+    // Offline / non-Supabase fallback (e.g. unit/local mode)
+    const resolvedOffline = await customerService.resolveCustomerForOrderAsync({
+      customerId: input.customerId,
+      customerName: cleanName,
+      mobile: normMobile,
+      alternativeMobile: input.alternativeMobile,
+      address: combinedAddress || undefined,
+      preferredLanguage: input.preferredLanguage || 'ta',
+    });
+
+    const localOrders = this.getAll();
+    const orderNumber = generateOrderId(localOrders);
+    const orderUuid = generateUuid();
+    const savedPayments: OrderPayment[] = paymentEntries.map((p, idx) => ({
+      ...p,
+      id: `pay-${Date.now()}-${idx + 1}`,
+      orderId: orderUuid,
+      createdAt: new Date().toISOString(),
+    }));
+
+    const offlineOrder = applySummaryToOrder(
+      {
+        id: orderUuid,
+        orderNumber,
+        customerId: resolvedOffline.customer.id,
+        customerName: cleanName,
+        mobile: normMobile,
+        alternativeMobile: input.alternativeMobile?.trim() || undefined,
+        orderSource: input.orderSource || 'Phone Call',
+        cateringLocation: input.cateringLocation?.trim() || undefined,
+        eventAddress: input.eventAddress?.trim() || '',
+        city: input.city?.trim() || undefined,
+        pinCode: input.pinCode?.trim() || undefined,
+        landmark: input.landmark?.trim() || undefined,
+        eventType: input.eventType?.trim() || undefined,
+        orderDate: input.orderDate,
+        deliveryTime: input.deliveryTime?.trim() || undefined,
+        guestCount: input.guestCount ?? null,
+        items: normalizedItems,
+        foodQuantities: input.foodQuantities,
+        totalAmount: cleanTotal,
+        payments: savedPayments,
+        status: input.status || 'Confirmed',
+        kitchenSheetStatus: 'Not Prepared',
+        notes: input.notes.trim(),
+        adminNotes: input.adminNotes?.trim() || undefined,
+        createdAt: new Date().toISOString(),
+        invoiceGenerated: false,
+      },
+      cleanTotal,
+      savedPayments
+    ).order;
+
+    customerService.commitToLocalCache(resolvedOffline.customer);
+    persistOrderCounter(offlineOrder.orderNumber);
+    localOrders.unshift(offlineOrder);
+    localStorage.setItem(ORDERS_KEY, JSON.stringify(localOrders));
+    return offlineOrder;
+  },
+
   async create(data: Omit<Order, 'id' | 'createdAt' | 'invoiceGenerated'>): Promise<Order> {
     const orders = this.getAll();
     const validPayments = getValidOrderPayments(data.payments || []);
     const initialSummary = calculateOrderPaymentSummary(data.totalAmount, validPayments);
+    const isPublicWebsiteSubmission =
+      (data.orderSource || 'Website') === 'Website' &&
+      validPayments.length === 0 &&
+      !(await hasAuthenticatedSession());
+
+    const safeCustomerId =
+      data.customerId && isValidUuid(data.customerId) ? data.customerId : undefined;
 
     const orderNumber = generateOrderId(orders);
     const orderUuid = generateUuid();
 
     const order: Order = {
       ...data,
+      customerId: safeCustomerId,
       id: orderUuid,
       orderNumber,
       orderSource: data.orderSource || 'Website',
@@ -607,8 +1092,8 @@ export const orderService = {
     if (isSupabaseConfigured) {
       console.log(`[orderService] Persisting order ${orderNumber} (${orderUuid}) to Supabase...`);
 
-      // Only use public anonymous submit_order RPC when there are no admin-recorded payments and RPC is available
-      if (validPayments.length === 0 && !unavailableOrderRpcs.has('submit_order')) {
+      // Only use public anonymous submit_order RPC for website visitor enquiries
+      if (isPublicWebsiteSubmission && !unavailableOrderRpcs.has('submit_order')) {
         try {
           const rpcPayload = {
             customer_name: data.customerName,
@@ -626,7 +1111,7 @@ export const orderService = {
             notes: packOrderNotes(order, data.notes || ''),
             food_quantities: data.foodQuantities || [],
             items: (data.items || []).map((it) => ({
-              dish_id: dishService.hasSupabaseDishId(it.dishId) ? it.dishId : null,
+              dish_id: isValidUuid(it.dishId) && dishService.hasSupabaseDishId(it.dishId) ? it.dishId : null,
               dish_name: it.dishName,
               category_id: resolveDishCategoryId(it.dishId, it.dishName, it.categoryId),
               quantity:
@@ -648,6 +1133,7 @@ export const orderService = {
                 ...order,
                 id: rpcRes.order_id,
                 orderNumber: rpcRes.order_number,
+                customerId: rpcRes.customer_id || safeCustomerId,
               },
               order.totalAmount,
               []
@@ -667,62 +1153,127 @@ export const orderService = {
         }
       }
 
-      const verifiedRow = mapOrderToRow(order, orderUuid, orderNumber);
-      const ordResult = await supabase.from('orders').insert(verifiedRow);
-
-      if (ordResult.error) {
-        console.error('[orderService] Supabase order insertion failed:', {
-          code: ordResult.error.code,
-          message: ordResult.error.message,
-          details: ordResult.error.details,
-          hint: ordResult.error.hint,
-        });
-        throw new Error(
-          `Supabase Error (${ordResult.error.code || 'UNKNOWN'}): ${ordResult.error.message}`
-        );
-      }
-
-      // Persist any initial payments (manual Admin Add Order) into public.payments
-      if (validPayments.length > 0) {
-        let latestPayments: OrderPayment[] = [];
-        for (const p of validPayments) {
-          const saved = await paymentService.insertPayment({
-            orderUuid,
-            totalAmount: initialSummary.totalAmount,
-            payment: {
-              orderId: orderUuid,
-              amount: p.amount,
-              date: p.date || data.orderDate || new Date().toISOString().split('T')[0],
-              method: p.method || 'UPI',
-              transactionRef: p.transactionRef,
-              note: p.note,
-            },
+      let createdFallbackCustomer: { id: string; wasCreated: boolean; customer: ReturnType<typeof customerService.getAll>[number] } | null = null;
+      if (!safeCustomerId) {
+        try {
+          const resolved = await customerService.resolveCustomerForOrderAsync({
+            customerName: data.customerName,
+            mobile: data.mobile,
+            alternativeMobile: data.alternativeMobile,
+            address: [data.cateringLocation, data.eventAddress, data.city, data.pinCode]
+              .filter(Boolean)
+              .join(', '),
+            preferredLanguage: 'ta',
           });
-          latestPayments = saved.payments;
+          createdFallbackCustomer = {
+            id: resolved.customer.id,
+            wasCreated: resolved.wasCreated,
+            customer: resolved.customer,
+          };
+          order.customerId = resolved.customer.id;
+        } catch (custErr) {
+          console.warn('[orderService] Customer link warning on create():', custErr);
         }
-        const synced = applySummaryToOrder(order, order.totalAmount, latestPayments);
-        order.payments = synced.order.payments;
-        order.advanceAmount = synced.summary.totalPaid;
-        order.balancePaid = 0;
-        order.paymentStatus = synced.summary.paymentStatus;
       }
 
-      console.log(`[orderService] Order ${orderNumber} created successfully in Supabase.`);
+      const dbNumbers = await fetchDbOrderNumbers();
+      let insertedOrderId = '';
+      let insertedOrderNumber = orderNumber;
+      let lastOrdErr: any = null;
 
-      // 2. Insert order items strictly using verified public.order_items columns
-      if (Array.isArray(data.items) && data.items.length > 0) {
-        const verifiedItemRows = buildVerifiedOrderItemRows(orderUuid, data.items);
-        const itemResult = await supabase.from('order_items').insert(verifiedItemRows);
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const candidateNum =
+          attempt === 0 && dbNumbers.length === 0
+            ? orderNumber
+            : computeNextOrderNumberFromPool(orders, dbNumbers, attempt);
+        const verifiedRow = mapOrderToRow(order, orderUuid, candidateNum);
+        const ordResult = await supabase.from('orders').insert(verifiedRow);
 
-        if (itemResult.error) {
-          console.error('[orderService] Critical: order_items insert failed:', itemResult.error);
-          throw new Error(`Order created, but items could not be saved: ${itemResult.error.message}`);
+        if (!ordResult.error) {
+          insertedOrderId = orderUuid;
+          insertedOrderNumber = candidateNum;
+          order.orderNumber = candidateNum;
+          lastOrdErr = null;
+          break;
         }
-        console.log(`[orderService] Successfully persisted ${data.items.length} items to public.order_items.`);
+        lastOrdErr = ordResult.error;
+        if (isUniqueOrderNumberError(ordResult.error)) {
+          dbNumbers.push(candidateNum);
+          continue;
+        }
+        break;
+      }
+
+      if (lastOrdErr || !insertedOrderId) {
+        if (createdFallbackCustomer?.wasCreated) {
+          try { await customerService.rollbackCreatedCustomerAsync(createdFallbackCustomer.id); } catch {}
+        }
+        console.error('[orderService] Supabase order insertion failed:', {
+          code: lastOrdErr?.code,
+          message: lastOrdErr?.message,
+          details: lastOrdErr?.details,
+          hint: lastOrdErr?.hint,
+        });
+        throw formatSupabaseError('Supabase order save failed', lastOrdErr);
+      }
+
+      // Rollback order cleanly if subsequent item or payment steps fail
+      try {
+        // Persist any initial payments (manual Admin Add Order) into public.payments
+        if (validPayments.length > 0) {
+          let latestPayments: OrderPayment[] = [];
+          for (const p of validPayments) {
+            const saved = await paymentService.insertPayment({
+              orderUuid,
+              totalAmount: initialSummary.totalAmount,
+              payment: {
+                orderId: orderUuid,
+                amount: p.amount,
+                date: p.date || data.orderDate || new Date().toISOString().split('T')[0],
+                method: p.method || 'UPI',
+                transactionRef: p.transactionRef,
+                note: p.note,
+              },
+            });
+            latestPayments = saved.payments;
+          }
+          const synced = applySummaryToOrder(order, order.totalAmount, latestPayments);
+          order.payments = synced.order.payments;
+          order.advanceAmount = synced.summary.totalPaid;
+          order.balancePaid = 0;
+          order.paymentStatus = synced.summary.paymentStatus;
+        }
+
+        console.log(`[orderService] Order ${insertedOrderNumber} created successfully in Supabase.`);
+
+        // 2. Insert order items strictly using verified public.order_items columns
+        if (Array.isArray(data.items) && data.items.length > 0) {
+          const verifiedItemRows = buildVerifiedOrderItemRows(orderUuid, data.items);
+          const itemResult = await supabase.from('order_items').insert(verifiedItemRows);
+
+          if (itemResult.error) {
+            console.error('[orderService] Critical: order_items insert failed:', itemResult.error);
+            throw formatSupabaseError('Order items could not be saved', itemResult.error);
+          }
+          console.log(`[orderService] Successfully persisted ${data.items.length} items to public.order_items.`);
+        }
+
+        if (createdFallbackCustomer) {
+          customerService.commitToLocalCache(createdFallbackCustomer.customer);
+        }
+      } catch (postInsertErr) {
+        try { await supabase.from('payments').delete().eq('order_id', orderUuid); } catch {}
+        try { await supabase.from('order_items').delete().eq('order_id', orderUuid); } catch {}
+        try { await supabase.from('orders').delete().eq('id', orderUuid); } catch {}
+        if (createdFallbackCustomer?.wasCreated) {
+          try { await customerService.rollbackCreatedCustomerAsync(createdFallbackCustomer.id); } catch {}
+        }
+        throw postInsertErr;
       }
     }
 
-    // 3. Update local cache
+    // 3. Update local cache ONLY after Supabase succeeds
+    persistOrderCounter(order.orderNumber);
     orders.unshift(order);
     localStorage.setItem(ORDERS_KEY, JSON.stringify(orders));
 
@@ -1460,12 +2011,13 @@ export const orderService = {
             : generateUuid();
           const targetNum = orderNum || `ORD-${String(result.migrated + 1).padStart(4, '0')}`;
 
-          const combinedNotes = `[Address: ${order.eventAddress || 'Not specified'}] [Event: ${order.eventType || 'Catering'}] [Source: ${order.orderSource || 'Website'}] ${order.notes || ''}`.trim();
+          const combinedNotes = packOrderNotes(order, order.notes || '');
 
           const summary = calculateOrderPaymentSummary(order.totalAmount, order.payments);
           const basePayload = {
             id: orderUuid,
             order_number: targetNum,
+            customer_id: order.customerId && isValidUuid(order.customerId) ? order.customerId : null,
             customer_name: order.customerName,
             phone: order.mobile,
             delivery_date: order.orderDate,

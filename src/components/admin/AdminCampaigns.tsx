@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   Send,
   MessageSquare,
@@ -50,7 +50,16 @@ export const AdminCampaigns: React.FC = () => {
   const [showConfirmModal, setShowConfirmModal] = useState(false);
   const [toast, setToast] = useState('');
 
-  const allCustomers = useMemo(() => customerService.getAll(), []);
+  const [allCustomers, setAllCustomers] = useState(() => customerService.getAll());
+
+  useEffect(() => {
+    customerService
+      .syncFromSupabase()
+      .then((synced) => {
+        if (Array.isArray(synced)) setAllCustomers(synced);
+      })
+      .catch(() => {});
+  }, []);
 
   // Filter eligible recipients based on marketingConsent
   const eligibleRecipients = useMemo(() => {

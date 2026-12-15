@@ -48,9 +48,26 @@ export const AdminKitchenSheet: React.FC<AdminKitchenSheetProps> = ({ initialOrd
     setOrders(all);
 
     if (initialOrderId) {
-      const match = all.find((o) => o.id === initialOrderId);
+      const match = all.find((o) => o.id === initialOrderId || o.orderNumber === initialOrderId);
       if (match) setSelectedOrder(match);
     }
+
+    Promise.all([
+      orderService.syncFromSupabase(),
+      kitchenSheetService.syncFromSupabase(),
+    ])
+      .then(([syncedOrders]) => {
+        if (Array.isArray(syncedOrders)) {
+          setOrders(syncedOrders);
+          if (initialOrderId) {
+            const match = syncedOrders.find(
+              (o) => o.id === initialOrderId || o.orderNumber === initialOrderId
+            );
+            if (match) setSelectedOrder(match);
+          }
+        }
+      })
+      .catch(() => {});
   }
 
   useEffect(() => {
@@ -74,7 +91,9 @@ export const AdminKitchenSheet: React.FC<AdminKitchenSheetProps> = ({ initialOrd
 
     if (search.trim()) {
       const q = search.toLowerCase();
-      const matchId = order.id.toLowerCase().includes(q);
+      const matchId =
+        order.id.toLowerCase().includes(q) ||
+        Boolean(order.orderNumber && order.orderNumber.toLowerCase().includes(q));
       const matchName = order.customerName.toLowerCase().includes(q);
       const matchMobile = order.mobile.includes(q);
       return matchId || matchName || matchMobile;
@@ -273,7 +292,7 @@ export const AdminKitchenSheet: React.FC<AdminKitchenSheetProps> = ({ initialOrd
                       <tr key={order.id} className="hover:bg-slate-50/80 transition-colors">
                         {/* Order ID */}
                         <td className="px-5 py-4 font-mono font-bold text-primary text-xs">
-                          {order.id}
+                          {order.orderNumber || order.id}
                         </td>
 
                         {/* Customer */}
@@ -380,7 +399,7 @@ export const AdminKitchenSheet: React.FC<AdminKitchenSheetProps> = ({ initialOrd
                 >
                   <div className="flex items-center justify-between">
                     <span className="font-mono text-xs font-bold text-primary bg-blue-50 px-2 py-0.5 rounded-lg border border-blue-200">
-                      {order.id}
+                      {order.orderNumber || order.id}
                     </span>
                     <span
                       className={`text-[11px] font-bold px-2.5 py-0.5 rounded-full border ${badge.bg} ${badge.text} ${badge.border}`}

@@ -12,8 +12,14 @@ import {
   ShieldCheck,
   ShieldAlert,
   UserCheck,
+  AlertTriangle,
+  Loader2,
 } from 'lucide-react';
-import { customerService, normalizeMobile } from '../../services/customerService';
+import {
+  customerService,
+  formatCustomerDisplayId,
+  normalizeMobile,
+} from '../../services/customerService';
 import { orderService } from '../../services/orderService';
 import {
   calculateOrderPaymentSummary,
@@ -22,7 +28,7 @@ import {
   PAYMENT_STATUS_BADGE_CLASSES,
 } from '../../utils/paymentCalculations';
 import { useLanguage } from '../../context/LanguageContext';
-import type { Customer } from '../../types/admin';
+import type { Customer, Order } from '../../types/admin';
 
 interface CustomerFormData {
   name: string;
@@ -45,7 +51,7 @@ const emptyCustomerForm = (): CustomerFormData => ({
   anniversaryDate: '',
   preferredLanguage: 'ta',
   notes: '',
-  marketingConsent: true,
+  marketingConsent: false,
 });
 
 export const AdminCustomers: React.FC = () => {
@@ -53,6 +59,7 @@ export const AdminCustomers: React.FC = () => {
   const isTa = lang === 'ta';
 
   const [customers, setCustomers] = useState<Customer[]>([]);
+  const [orders, setOrders] = useState<Order[]>([]);
   const [search, setSearch] = useState('');
   const [consentFilter, setConsentFilter] = useState<'all' | 'consented' | 'opted_out'>('all');
   const [langFilter, setLangFilter] = useState<'all' | 'en' | 'ta'>('all');
@@ -63,23 +70,28 @@ export const AdminCustomers: React.FC = () => {
   const [selectedCustomer, setSelectedCustomer] = useState<Customer | null>(null);
   const [form, setForm] = useState<CustomerFormData>(emptyCustomerForm());
   const [formErrors, setFormErrors] = useState<Record<string, string>>({});
+  const [submitError, setSubmitError] = useState('');
+  const [savingCustomer, setSavingCustomer] = useState(false);
   const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null);
   const [toast, setToast] = useState('');
 
-  function loadCustomers() {
+  async function loadCustomers() {
     setCustomers(customerService.getAll());
-    Promise.all([
-      customerService.syncFromSupabase(),
-      orderService.syncFromSupabase(),
-    ])
-      .then(([synced]) => {
-        if (synced && Array.isArray(synced)) setCustomers(synced);
-      })
-      .catch(() => {});
+    setOrders(orderService.getAll());
+    try {
+      const [syncedCustomers, syncedOrders] = await Promise.all([
+        customerService.syncFromSupabase(),
+        orderService.syncFromSupabase(),
+      ]);
+      if (Array.isArray(syncedCustomers)) setCustomers(syncedCustomers);
+      if (Array.isArray(syncedOrders)) setOrders(syncedOrders);
+    } catch {
+      // Keep local snapshot if offline
+    }
   }
 
   useEffect(() => {
-    loadCustomers();
+    void loadCustomers();
   }, []);
 
   function showToast(msg: string) {
@@ -95,6 +107,7 @@ export const AdminCustomers: React.FC = () => {
         c.name.toLowerCase().includes(q) ||
         c.mobile.includes(q) ||
         c.id.toLowerCase().includes(q) ||
+        formatCustomerDisplayId(c).toLowerCase().includes(q) ||
         (c.email && c.email.toLowerCase().includes(q))
       );
     });
@@ -116,6 +129,7 @@ export const AdminCustomers: React.FC = () => {
     setEditingCustomer(null);
     setForm(emptyCustomerForm());
     setFormErrors({});
+    setSubmitError('');
     setIsAddModalOpen(true);
   }
 
@@ -133,6 +147,7 @@ export const AdminCustomers: React.FC = () => {
       marketingConsent: c.marketingConsent,
     });
     setFormErrors({});
+    setSubmitError('');
     setIsAddModalOpen(true);
   }
 
@@ -149,12 +164,13 @@ export const AdminCustomers: React.FC = () => {
     } else if (clean.length < 10) {
       errs.mobile = isTa ? '10 இலக்க மொபைல் எண்ணை உள்ளிடவும்' : 'Enter a valid 10-digit mobile number.';
     } else {
-      // Check duplicate on new customer
-      const existing = customerService.getByMobile(clean);
-      if (existing && (!editingCustomer || existing.id !== editingCustomer.id)) {
+      // Check duplicate on new customer using normalized mobile
+      const existing = customerService.findMatchesByMobile(clean, customers);
+      const conflict = existing.find((c) => !editingCustomer || c.id !== editingCustomer.id);
+      if (conflict) {
         errs.mobile = isTa
-          ? `இந்த மொபைல் எண் முன்பே உள்ளது (${existing.name} - ${existing.id})`
-          : `A customer with this mobile number already exists (${existing.name} - ${existing.id})`;
+          ? `இந்த மொபைல் எண் முன்பே உள்ளது (${conflict.name} - ${formatCustomerDisplayId(conflict)})`
+          : `A customer with this mobile number already exists (${conflict.name} - ${formatCustomerDisplayId(conflict)})`;
       }
     }
 
@@ -166,53 +182,85 @@ export const AdminCustomers: React.FC = () => {
     return Object.keys(errs).length === 0;
   }
 
-  function handleSaveCustomer(e: React.FormEvent) {
+  async function handleSaveCustomer(e: React.FormEvent) {
     e.preventDefault();
+    if (savingCustomer) return;
+    setSubmitError('');
     if (!validateForm()) return;
 
-    if (editingCustomer) {
-      customerService.update(editingCustomer.id, {
-        name: form.name.trim(),
-        mobile: form.mobile.replace(/\D/g, ''),
-        alternativeMobile: form.alternativeMobile.replace(/\D/g, '') || undefined,
-        email: form.email.trim() || undefined,
-        birthday: form.birthday || undefined,
-        anniversaryDate: form.anniversaryDate || undefined,
-        preferredLanguage: form.preferredLanguage,
-        notes: form.notes.trim() || undefined,
-        marketingConsent: form.marketingConsent,
-      });
-      showToast(isTa ? 'வாடிக்கையாளர் விவரங்கள் புதுப்பிக்கப்பட்டன' : 'Customer details updated successfully.');
-    } else {
-      customerService.create({
-        name: form.name.trim(),
-        mobile: form.mobile.replace(/\D/g, ''),
-        alternativeMobile: form.alternativeMobile.replace(/\D/g, '') || undefined,
-        email: form.email.trim() || undefined,
-        birthday: form.birthday || undefined,
-        anniversaryDate: form.anniversaryDate || undefined,
-        preferredLanguage: form.preferredLanguage,
-        notes: form.notes.trim() || undefined,
-        marketingConsent: form.marketingConsent,
-      });
-      showToast(isTa ? 'புதிய வாடிக்கையாளர் சேர்க்கப்பட்டார்' : 'Customer created successfully.');
-    }
+    setSavingCustomer(true);
+    try {
+      let savedCustomer: Customer;
+      if (editingCustomer) {
+        savedCustomer = await customerService.updateAsync(editingCustomer.id, {
+          name: form.name.trim(),
+          mobile: normalizeMobile(form.mobile),
+          alternativeMobile: form.alternativeMobile
+            ? normalizeMobile(form.alternativeMobile)
+            : undefined,
+          email: form.email.trim() || undefined,
+          birthday: form.birthday || undefined,
+          anniversaryDate: form.anniversaryDate || undefined,
+          preferredLanguage: form.preferredLanguage,
+          notes: form.notes.trim() || undefined,
+          marketingConsent: form.marketingConsent,
+        });
+        showToast(
+          isTa
+            ? 'வாடிக்கையாளர் விவரங்கள் புதுப்பிக்கப்பட்டன'
+            : 'Customer details updated successfully.'
+        );
+      } else {
+        savedCustomer = await customerService.createAsync({
+          name: form.name.trim(),
+          mobile: normalizeMobile(form.mobile),
+          alternativeMobile: form.alternativeMobile
+            ? normalizeMobile(form.alternativeMobile)
+            : undefined,
+          email: form.email.trim() || undefined,
+          birthday: form.birthday || undefined,
+          anniversaryDate: form.anniversaryDate || undefined,
+          preferredLanguage: form.preferredLanguage,
+          notes: form.notes.trim() || undefined,
+          marketingConsent: form.marketingConsent,
+        });
+        showToast(
+          isTa ? 'புதிய வாடிக்கையாளர் சேர்க்கப்பட்டார்' : 'Customer created successfully.'
+        );
+      }
 
-    loadCustomers();
-    setIsAddModalOpen(false);
-    if (selectedCustomer && editingCustomer && selectedCustomer.id === editingCustomer.id) {
-      setSelectedCustomer(customerService.getById(editingCustomer.id) || null);
+      setIsAddModalOpen(false);
+      await loadCustomers();
+      if (selectedCustomer && editingCustomer && selectedCustomer.id === editingCustomer.id) {
+        setSelectedCustomer(savedCustomer);
+      }
+    } catch (err: any) {
+      console.error('[AdminCustomers] Save customer failed:', err);
+      setSubmitError(
+        err?.message ||
+          (isTa
+            ? 'வாடிக்கையாளரைச் சேமிப்பதில் பிழை ஏற்பட்டது.'
+            : 'Failed to save customer in Supabase. Please retry.')
+      );
+    } finally {
+      setSavingCustomer(false);
     }
   }
 
-  function handleDeleteCustomer(id: string) {
-    customerService.delete(id);
-    loadCustomers();
-    setDeleteConfirmId(null);
-    if (selectedCustomer?.id === id) {
-      setSelectedCustomer(null);
+  async function handleDeleteCustomer(id: string) {
+    try {
+      await customerService.deleteAsync(id);
+      await loadCustomers();
+      setDeleteConfirmId(null);
+      if (selectedCustomer?.id === id) {
+        setSelectedCustomer(null);
+      }
+      showToast(isTa ? 'வாடிக்கையாளர் நீக்கப்பட்டார்' : 'Customer deleted.');
+    } catch (err: any) {
+      console.error('[AdminCustomers] Delete customer failed:', err);
+      showToast(err?.message || 'Failed to delete customer.');
+      setDeleteConfirmId(null);
     }
-    showToast(isTa ? 'வாடிக்கையாளர் நீக்கப்பட்டார்' : 'Customer deleted.');
   }
 
   const totalCount = customers.length;
@@ -354,7 +402,7 @@ export const AdminCustomers: React.FC = () => {
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {filteredCustomers.map((customer) => {
-                  const metrics = customerService.getCustomerMetrics(customer.id);
+                  const metrics = customerService.getCustomerMetrics(customer, orders);
                   return (
                     <tr
                       key={customer.id}
@@ -362,7 +410,7 @@ export const AdminCustomers: React.FC = () => {
                       onClick={() => setSelectedCustomer(customer)}
                     >
                       <td className="px-5 py-3.5 font-mono text-primary font-bold text-xs">
-                        {customer.id}
+                        {formatCustomerDisplayId(customer)}
                       </td>
                       <td className="px-5 py-3.5">
                         <p className="font-bold text-slate-900">{customer.name}</p>
@@ -446,7 +494,9 @@ export const AdminCustomers: React.FC = () => {
             {/* Header */}
             <div className="flex items-center justify-between px-6 py-4 border-b border-slate-100 bg-slate-50">
               <div>
-                <span className="text-xs font-mono text-primary font-bold">{selectedCustomer.id}</span>
+                <span className="text-xs font-mono text-primary font-bold">
+                  {formatCustomerDisplayId(selectedCustomer)}
+                </span>
                 <h3 className="text-lg font-bold text-slate-900">{selectedCustomer.name}</h3>
               </div>
               <div className="flex items-center gap-2">
@@ -535,8 +585,8 @@ export const AdminCustomers: React.FC = () => {
                 </h4>
 
                 {(() => {
-                  const orders = customerService.getCustomerOrders(selectedCustomer.id);
-                  if (orders.length === 0) {
+                  const customerOrders = customerService.getCustomerOrders(selectedCustomer, orders);
+                  if (customerOrders.length === 0) {
                     return (
                       <div className="py-6 text-center text-xs text-slate-400 bg-slate-50 rounded-xl">
                         No orders recorded for this customer yet.
@@ -546,7 +596,7 @@ export const AdminCustomers: React.FC = () => {
 
                   return (
                     <div className="space-y-2">
-                      {orders.map((ord) => {
+                      {customerOrders.map((ord) => {
                         const summary = calculateOrderPaymentSummary(ord.totalAmount, ord.payments);
                         return (
                           <div
@@ -744,19 +794,38 @@ export const AdminCustomers: React.FC = () => {
                 </div>
               </label>
 
+              {submitError && (
+                <div
+                  role="alert"
+                  className="bg-red-50 border border-red-200 text-red-700 rounded-lg px-3 py-2 text-xs flex items-start gap-2"
+                >
+                  <AlertTriangle size={14} className="flex-shrink-0 mt-0.5" />
+                  <span>{submitError}</span>
+                </div>
+              )}
+
               <div className="flex gap-3 pt-2">
                 <button
                   type="button"
+                  disabled={savingCustomer}
                   onClick={() => setIsAddModalOpen(false)}
-                  className="flex-1 py-2.5 border border-slate-300 rounded-xl text-sm font-medium text-slate-700 hover:bg-slate-50"
+                  className="flex-1 py-2.5 border border-slate-300 rounded-xl text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="flex-1 py-2.5 bg-primary hover:bg-primary/90 text-white rounded-xl text-sm font-semibold transition-colors shadow-sm"
+                  disabled={savingCustomer}
+                  className="flex-1 py-2.5 bg-primary hover:bg-primary/90 text-white rounded-xl text-sm font-semibold transition-colors shadow-sm disabled:opacity-50 inline-flex items-center justify-center gap-1.5"
                 >
-                  {editingCustomer ? 'Update Customer' : 'Save Customer'}
+                  {savingCustomer && <Loader2 size={14} className="animate-spin" />}
+                  <span>
+                    {savingCustomer
+                      ? isTa ? 'சேமிக்கிறது...' : 'Saving...'
+                      : editingCustomer
+                      ? 'Update Customer'
+                      : 'Save Customer'}
+                  </span>
                 </button>
               </div>
             </form>

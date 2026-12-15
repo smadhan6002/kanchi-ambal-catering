@@ -112,23 +112,18 @@ export const migrationService = {
       return summary;
     }
 
-    // 1. Customers
+    // 1. Customers (strictly UUID PK + live schema columns `phone`, `alternate_phone`, `address`)
     try {
+      const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
       const customers: Customer[] = JSON.parse(localStorage.getItem('annapoorna_customers') || '[]');
       if (customers.length > 0) {
         const rows = customers.map((c) => ({
-          id: c.id,
+          id: uuidRegex.test(c.id) ? c.id : (typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `00000000-0000-4000-8000-${String(Date.now()).slice(-12)}`),
           name: c.name,
-          mobile: c.mobile,
-          alternative_mobile: c.alternativeMobile || null,
-          email: c.email || null,
-          birthday: c.birthday || null,
-          anniversary_date: c.anniversaryDate || null,
-          preferred_language: c.preferredLanguage || 'ta',
-          marketing_consent: c.marketingConsent ?? true,
-          notes: c.notes || null,
+          phone: c.mobile,
+          alternate_phone: c.alternativeMobile || null,
+          address: c.address || null,
           created_at: c.createdAt || new Date().toISOString(),
-          updated_at: c.updatedAt || new Date().toISOString(),
         }));
         const { error } = await supabase.from('customers').upsert(rows, { onConflict: 'id' });
         if (error) summary.errors.push(`Customers migration: ${error.message}`);

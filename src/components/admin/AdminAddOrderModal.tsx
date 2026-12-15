@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   X,
   Search,
@@ -9,11 +9,19 @@ import {
   IndianRupee,
   Layers,
   Sparkles,
+  AlertTriangle,
+  Loader2,
 } from 'lucide-react';
 import { categories as staticCategories, type MenuItem } from '../../data/menu';
 import { dishService } from '../../services/dishService';
 import { orderService } from '../../services/orderService';
-import { customerService } from '../../services/customerService';
+import {
+  customerService,
+  formatCustomerDisplayId,
+  isValidUuid,
+  normalizeMobile,
+} from '../../services/customerService';
+import { getTodayKolkata } from '../../services/revenueService';
 import { getDishUnitConfig, MEASUREMENT_UNITS, normalizeUnitId } from '../../data/units';
 import { useLanguage } from '../../context/LanguageContext';
 import {
@@ -28,7 +36,7 @@ import {
   roundCurrency,
   SUPPORTED_PAYMENT_METHODS,
 } from '../../utils/paymentCalculations';
-import type { Order, OrderStatus, OrderSource, PaymentMethod, OrderPayment } from '../../types/admin';
+import type { Order, OrderStatus, OrderSource, PaymentMethod, OrderPayment, Customer } from '../../types/admin';
 
 interface SelectedOrderItem {
   tempId: string;
@@ -81,23 +89,30 @@ export const AdminAddOrderModal: React.FC<AdminAddOrderModalProps> = ({
   const { dishName: getDishNameTa, lang } = useLanguage();
   const isTa = lang === 'ta';
 
+  // Synced customers list for autocomplete
+  const [customersPool, setCustomersPool] = useState<Customer[]>(() => customerService.getAll());
+
   // Customer state
   const [selectedCustomerId, setSelectedCustomerId] = useState<string | undefined>(
-    initialCustomer?.id
+    initialCustomer?.id && isValidUuid(initialCustomer.id) ? initialCustomer.id : undefined
   );
+  const [selectedCustomerMobileRef, setSelectedCustomerMobileRef] = useState<string>(
+    initialCustomer?.id && isValidUuid(initialCustomer.id) ? normalizeMobile(initialCustomer.mobile) : ''
+  );
+  const [selectedCustomerCode, setSelectedCustomerCode] = useState<string | undefined>(undefined);
   const [customerName, setCustomerName] = useState(initialCustomer?.name || '');
   const [mobile, setMobile] = useState(initialCustomer?.mobile || '');
   const [altMobile, setAltMobile] = useState(initialCustomer?.alternativeMobile || '');
   const [customerSearchQuery, setCustomerSearchQuery] = useState('');
   const [showCustomerSuggestions, setShowCustomerSuggestions] = useState(false);
 
-  // Order Details
+  // Order Details (India/Kolkata defaults)
   const [orderSource, setOrderSource] = useState<OrderSource>('Phone Call');
-  const [orderDate, setOrderDate] = useState(() => new Date().toISOString().split('T')[0]);
+  const [orderDate, setOrderDate] = useState(() => getTodayKolkata());
   const [deliveryDate, setDeliveryDate] = useState(() => {
-    const tomorrow = new Date();
-    tomorrow.setDate(tomorrow.getDate() + 1);
-    return tomorrow.toISOString().split('T')[0];
+    const today = new Date(`${getTodayKolkata()}T00:00:00+05:30`);
+    today.setDate(today.getDate() + 1);
+    return today.toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
   });
   const [deliveryTime, setDeliveryTime] = useState('');
   const [cateringLocation, setCateringLocation] = useState('');
@@ -116,15 +131,34 @@ export const AdminAddOrderModal: React.FC<AdminAddOrderModalProps> = ({
   const [dishSearch, setDishSearch] = useState('');
   const [selectedCategoryFilter, setSelectedCategoryFilter] = useState('all');
 
-  // Payment state
+  // Payment state (supports advance + multiple additional installments)
   const [totalAmountInput, setTotalAmountInput] = useState('');
   const [advanceAmountInput, setAdvanceAmountInput] = useState('');
   const [advanceMethod, setAdvanceMethod] = useState<PaymentMethod>('UPI');
-  const [advanceNote] = useState('Initial advance payment');
+  const [advanceRef, setAdvanceRef] = useState('');
+  const [advanceNote, setAdvanceNote] = useState('Initial advance payment');
+  const [extraPayments, setExtraPayments] = useState<
+    Array<{ tempId: string; amount: string; date: string; method: PaymentMethod; transactionRef: string; note: string }>
+  >([]);
 
   // Form feedback & loading
   const [errors, setErrors] = useState<Record<string, string>>({});
+  const [submitError, setSubmitError] = useState('');
   const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    let active = true;
+    customerService
+      .syncFromSupabase()
+      .then((list) => {
+        if (active && Array.isArray(list)) setCustomersPool(list);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [isOpen]);
 
   // Combine static and admin-added dishes
   const allDishes = useMemo(() => {
@@ -149,11 +183,20 @@ export const AdminAddOrderModal: React.FC<AdminAddOrderModalProps> = ({
     return list;
   }, []);
 
-  // Customer search suggestions
+  // Customer search suggestions (from synced live customer pool)
   const customerSuggestions = useMemo(() => {
-    if (!customerSearchQuery.trim()) return [];
-    return customerService.search(customerSearchQuery).slice(0, 5);
-  }, [customerSearchQuery]);
+    const q = customerSearchQuery.trim().toLowerCase();
+    if (!q) return [];
+    const normDigits = q.replace(/\D/g, '');
+    return customersPool
+      .filter(
+        (c) =>
+          c.name.toLowerCase().includes(q) ||
+          (normDigits && normalizeMobile(c.mobile).includes(normDigits)) ||
+          formatCustomerDisplayId(c).toLowerCase().includes(q)
+      )
+      .slice(0, 5);
+  }, [customerSearchQuery, customersPool]);
 
   // Filtered dishes for selection (searches both English and Tamil cleanly)
   const filteredDishes = useMemo(() => {
@@ -207,23 +250,65 @@ export const AdminAddOrderModal: React.FC<AdminAddOrderModalProps> = ({
     );
   }
 
-  function handleSelectExistingCustomer(c: ReturnType<typeof customerService.getAll>[0]) {
-    setSelectedCustomerId(c.id);
+  function handleSelectExistingCustomer(c: Customer) {
+    setSelectedCustomerId(isValidUuid(c.id) ? c.id : undefined);
+    setSelectedCustomerMobileRef(normalizeMobile(c.mobile));
+    setSelectedCustomerCode(formatCustomerDisplayId(c));
     setCustomerName(c.name);
     setMobile(c.mobile);
     setAltMobile(c.alternativeMobile || '');
     setShowCustomerSuggestions(false);
     setCustomerSearchQuery('');
+    setSubmitError('');
   }
 
-  // Payment calculations
+  function handleAddExtraPaymentRow() {
+    setExtraPayments((prev) => [
+      ...prev,
+      {
+        tempId: `ep-${Date.now()}-${prev.length + 1}`,
+        amount: '',
+        date: orderDate || getTodayKolkata(),
+        method: 'UPI',
+        transactionRef: '',
+        note: '',
+      },
+    ]);
+  }
+
+  function handleRemoveExtraPaymentRow(tempId: string) {
+    setExtraPayments((prev) => prev.filter((p) => p.tempId !== tempId));
+  }
+
+  // Payment calculations (advance + any extra payment rows)
   const totalAmount = roundCurrency(totalAmountInput);
   const advanceAmount = roundCurrency(advanceAmountInput);
-  const previewPayments: OrderPayment[] =
-    advanceAmount > 0
-      ? [{ id: 'preview-adv', amount: advanceAmount, date: orderDate, method: advanceMethod }]
-      : [];
+  const previewPayments: OrderPayment[] = [
+    ...(advanceAmount > 0
+      ? [
+          {
+            id: 'preview-adv',
+            amount: advanceAmount,
+            date: orderDate,
+            method: advanceMethod,
+            transactionRef: advanceRef.trim() || undefined,
+            note: advanceNote.trim() || 'Initial advance payment',
+          },
+        ]
+      : []),
+    ...extraPayments
+      .filter((ep) => roundCurrency(ep.amount) > 0)
+      .map((ep, idx) => ({
+        id: `preview-ep-${idx}`,
+        amount: roundCurrency(ep.amount),
+        date: ep.date || orderDate,
+        method: ep.method,
+        transactionRef: ep.transactionRef.trim() || undefined,
+        note: ep.note.trim() || undefined,
+      })),
+  ];
   const paymentSummary = calculateOrderPaymentSummary(totalAmount, previewPayments);
+  const totalInitialPaid = paymentSummary.totalPaid;
   const balanceDue = paymentSummary.balanceDue;
   const paymentStatus = paymentSummary.paymentStatus;
 
@@ -234,7 +319,7 @@ export const AdminAddOrderModal: React.FC<AdminAddOrderModalProps> = ({
       errs.customerName = isTa ? 'வாடிக்கையாளர் பெயர் அவசியம்' : 'Customer Name is required.';
     }
 
-    const cleanMobile = mobile.replace(/\D/g, '');
+    const cleanMobile = normalizeMobile(mobile);
     if (!cleanMobile) {
       errs.mobile = isTa ? 'மொபைல் எண் அவசியம்' : 'Mobile Number is required.';
     } else if (cleanMobile.length < 10) {
@@ -263,10 +348,10 @@ export const AdminAddOrderModal: React.FC<AdminAddOrderModalProps> = ({
       errs.totalAmount = isTa ? 'மொத்தத் தொகை 0 அல்லது அதற்கு மேல் இருக்க வேண்டும்' : 'Total amount cannot be negative.';
     }
 
-    if (advanceAmount < 0 || (advanceAmount > 0 && (totalAmount <= 0 || advanceAmount > totalAmount))) {
+    if (totalInitialPaid > 0 && (totalAmount <= 0 || totalInitialPaid > totalAmount)) {
       errs.advanceAmount = isTa
-        ? 'முன்பணம் ₹0-க்கு மேல் மொத்த தொகைக்குள் இருக்க வேண்டும்'
-        : 'Advance payment cannot exceed the total amount (and Total Amount must be > ₹0).';
+        ? 'முன்பணம்/கட்டணங்களின் கூட்டுத்தொகை ₹0-க்கு மேல் மொத்த தொகைக்குள் இருக்க வேண்டும்'
+        : 'Total initial payments cannot exceed the Total Amount (and Total Amount must be > ₹0).';
     }
 
     setErrors(errs);
@@ -274,36 +359,25 @@ export const AdminAddOrderModal: React.FC<AdminAddOrderModalProps> = ({
   }
 
   async function handleSave(openDetail = false) {
+    if (saving) return;
+    setSubmitError('');
     if (!validate()) return;
     setSaving(true);
 
     try {
-      const cleanMobile = mobile.replace(/\D/g, '');
+      const cleanMobile = normalizeMobile(mobile);
 
-      // 1. Find or create Customer
-      let customerId = selectedCustomerId;
-      if (!customerId) {
-        const customer = customerService.findOrCreateFromOrder({
-          customerName: customerName.trim(),
-          mobile: cleanMobile,
-          alternativeMobile: altMobile.replace(/\D/g, '') || undefined,
-          notes: specialInstructions.trim() || undefined,
-          preferredLanguage: isTa ? 'ta' : 'en',
-        });
-        customerId = customer.id;
-      }
-
-      // 2. Format Order Items
+      // 1. Format Order Items
       const orderItems = selectedItems.map((item) => ({
         dishId: item.dishId,
         dishName: item.dishName,
-        categoryId: item.categoryId,
+        categoryId: resolveDishCategoryId(item.dishId, item.dishName, item.categoryId),
         quantity: item.quantity,
         unit: item.unit,
         notes: item.notes?.trim() || undefined,
       }));
 
-      // 3. Format Food Quantities for flexible measurement unit tracking
+      // 2. Format Food Quantities for flexible measurement unit tracking
       const foodQuantities = selectedItems.map((item) => ({
         dishId: item.dishId,
         dishName: item.dishName,
@@ -312,24 +386,25 @@ export const AdminAddOrderModal: React.FC<AdminAddOrderModalProps> = ({
         note: item.notes?.trim() || undefined,
       }));
 
-      // 4. Initial Payments array
-      const initialPayments: OrderPayment[] = [];
-      if (advanceAmount > 0) {
-        initialPayments.push({
-          id: `pay-${Date.now()}-adv`,
-          amount: advanceAmount,
-          date: orderDate,
-          method: advanceMethod,
-          note: advanceNote || 'Initial advance payment',
-        });
-      }
+      // 3. Build initial payment transactions (advance + any additional installments)
+      const initialPayments: Array<Omit<OrderPayment, 'id'>> = previewPayments.map((p) => ({
+        amount: p.amount,
+        date: p.date || orderDate,
+        method: p.method,
+        transactionRef: p.transactionRef,
+        note: p.note,
+      }));
 
-      // 5. Create Order
-      const newOrder = await orderService.create({
-        customerId,
+      // 4. Transactional Order + Customer Resolution + Items + Payments Save
+      const effectiveCustomerId =
+        selectedCustomerId && selectedCustomerMobileRef === cleanMobile ? selectedCustomerId : undefined;
+
+      const newOrder = await orderService.createManualOrder({
+        customerId: effectiveCustomerId,
         customerName: customerName.trim(),
         mobile: cleanMobile,
-        alternativeMobile: altMobile.replace(/\D/g, '') || undefined,
+        alternativeMobile: altMobile ? normalizeMobile(altMobile) : undefined,
+        preferredLanguage: initialCustomer?.preferredLanguage || (isTa ? 'ta' : 'en'),
         orderSource,
         cateringLocation: cateringLocation.trim() || undefined,
         eventAddress: deliveryAddress.trim(),
@@ -339,15 +414,10 @@ export const AdminAddOrderModal: React.FC<AdminAddOrderModalProps> = ({
         eventType: eventType.trim() || undefined,
         orderDate: deliveryDate,
         deliveryTime: deliveryTime.trim() || undefined,
-        items: orderItems.map((it) => ({
-          ...it,
-          categoryId: resolveDishCategoryId(it.dishId, it.dishName, it.categoryId),
-        })),
+        items: orderItems,
         guestCount: guestCount ? parseInt(guestCount, 10) : null,
         foodQuantities,
         totalAmount,
-        advanceAmount,
-        balancePaid: 0,
         payments: initialPayments,
         status,
         notes: specialInstructions.trim(),
@@ -356,6 +426,14 @@ export const AdminAddOrderModal: React.FC<AdminAddOrderModalProps> = ({
 
       onOrderSaved(newOrder, openDetail);
       onClose();
+    } catch (err: any) {
+      console.error('[AdminAddOrderModal] Save order failed:', err);
+      setSubmitError(
+        err?.message ||
+          (isTa
+            ? 'ஆர்டரை Supabase-இல் சேமிக்க முடியவில்லை. தயவுசெய்து மீண்டும் முயற்சிக்கவும்.'
+            : 'Unable to save manual order in Supabase. Your entered details are preserved; please check and retry.')
+      );
     } finally {
       setSaving(false);
     }
@@ -364,7 +442,7 @@ export const AdminAddOrderModal: React.FC<AdminAddOrderModalProps> = ({
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 md:p-6 overflow-y-auto">
       {/* Backdrop */}
-      <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm" onClick={onClose} />
+      <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm" onClick={() => !saving && onClose()} />
 
       {/* Modal Dialog */}
       <div className="relative bg-white rounded-2xl shadow-2xl w-full max-w-4xl max-h-[92vh] flex flex-col z-10 border border-slate-100 overflow-hidden my-auto">
@@ -386,8 +464,9 @@ export const AdminAddOrderModal: React.FC<AdminAddOrderModalProps> = ({
             </p>
           </div>
           <button
-            onClick={onClose}
-            className="p-2 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-lg transition-colors cursor-pointer"
+            onClick={() => !saving && onClose()}
+            disabled={saving}
+            className="p-2 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
           >
             <X size={20} />
           </button>
@@ -404,7 +483,7 @@ export const AdminAddOrderModal: React.FC<AdminAddOrderModalProps> = ({
               </h3>
               {selectedCustomerId && (
                 <span className="text-xs bg-green-100 text-green-700 font-medium px-2 py-0.5 rounded-full flex items-center gap-1">
-                  <Check size={12} /> {selectedCustomerId}
+                  <Check size={12} /> {selectedCustomerCode || formatCustomerDisplayId(selectedCustomerId)}
                 </span>
               )}
             </div>
@@ -449,7 +528,7 @@ export const AdminAddOrderModal: React.FC<AdminAddOrderModalProps> = ({
                         </p>
                       </div>
                       <span className="text-[11px] font-mono bg-slate-100 text-slate-600 px-2 py-0.5 rounded">
-                        {c.id}
+                        {formatCustomerDisplayId(c)}
                       </span>
                     </button>
                   ))}
@@ -492,7 +571,12 @@ export const AdminAddOrderModal: React.FC<AdminAddOrderModalProps> = ({
                     maxLength={10}
                     value={mobile}
                     onChange={(e) => {
-                      setMobile(e.target.value.replace(/\D/g, ''));
+                      const nextDigits = e.target.value.replace(/\D/g, '');
+                      setMobile(nextDigits);
+                      if (selectedCustomerId && normalizeMobile(nextDigits) !== selectedCustomerMobileRef) {
+                        setSelectedCustomerId(undefined);
+                        setSelectedCustomerCode(undefined);
+                      }
                       if (errors.mobile) setErrors((p) => ({ ...p, mobile: '' }));
                     }}
                     placeholder="9876543210"
@@ -994,6 +1078,135 @@ export const AdminAddOrderModal: React.FC<AdminAddOrderModalProps> = ({
               </div>
             </div>
 
+            {advanceAmount > 0 && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    {isTa ? 'பரிவர்த்தனை எண் (விருப்பம்)' : 'Transaction Reference (Optional)'}
+                  </label>
+                  <input
+                    type="text"
+                    value={advanceRef}
+                    onChange={(e) => setAdvanceRef(e.target.value)}
+                    placeholder={isTa ? 'எ.கா. UPI Ref / ரசீது எண்' : 'e.g. UPI Ref / Receipt No'}
+                    className="w-full px-3 py-1.5 text-xs sm:text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/40"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    {isTa ? 'கட்டணக் குறிப்பு (விருப்பம்)' : 'Payment Note (Optional)'}
+                  </label>
+                  <input
+                    type="text"
+                    value={advanceNote}
+                    onChange={(e) => setAdvanceNote(e.target.value)}
+                    placeholder="Initial advance payment"
+                    className="w-full px-3 py-1.5 text-xs sm:text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-primary/40"
+                  />
+                </div>
+              </div>
+            )}
+
+            {/* Additional payment installments support */}
+            {extraPayments.length > 0 && (
+              <div className="space-y-2 pt-1">
+                {extraPayments.map((ep, idx) => (
+                  <div
+                    key={ep.tempId}
+                    className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center bg-white p-2.5 rounded-xl border border-slate-200"
+                  >
+                    <div className="sm:col-span-3">
+                      <input
+                        type="number"
+                        min="1"
+                        placeholder={isTa ? 'தொகை ₹' : `Payment #${idx + 2} (₹)`}
+                        value={ep.amount}
+                        onChange={(e) =>
+                          setExtraPayments((prev) =>
+                            prev.map((row) =>
+                              row.tempId === ep.tempId ? { ...row, amount: e.target.value } : row
+                            )
+                          )
+                        }
+                        className="w-full px-2.5 py-1.5 text-xs font-semibold bg-slate-50 border border-slate-200 rounded-lg"
+                      />
+                    </div>
+                    <div className="sm:col-span-3">
+                      <input
+                        type="date"
+                        value={ep.date}
+                        onChange={(e) =>
+                          setExtraPayments((prev) =>
+                            prev.map((row) =>
+                              row.tempId === ep.tempId ? { ...row, date: e.target.value } : row
+                            )
+                          )
+                        }
+                        className="w-full px-2 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg"
+                      />
+                    </div>
+                    <div className="sm:col-span-2">
+                      <select
+                        value={ep.method}
+                        onChange={(e) =>
+                          setExtraPayments((prev) =>
+                            prev.map((row) =>
+                              row.tempId === ep.tempId
+                                ? { ...row, method: e.target.value as PaymentMethod }
+                                : row
+                            )
+                          )
+                        }
+                        className="w-full px-2 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg"
+                      >
+                        {PAYMENT_METHODS.map((m) => (
+                          <option key={m} value={m}>
+                            {m}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="sm:col-span-3">
+                      <input
+                        type="text"
+                        placeholder={isTa ? 'Ref / குறிப்பு' : 'Ref / Note'}
+                        value={ep.transactionRef}
+                        onChange={(e) =>
+                          setExtraPayments((prev) =>
+                            prev.map((row) =>
+                              row.tempId === ep.tempId ? { ...row, transactionRef: e.target.value } : row
+                            )
+                          )
+                        }
+                        className="w-full px-2.5 py-1.5 text-xs bg-slate-50 border border-slate-200 rounded-lg"
+                      />
+                    </div>
+                    <div className="sm:col-span-1 flex justify-end">
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveExtraPaymentRow(ep.tempId)}
+                        className="p-1 text-slate-400 hover:text-red-500 rounded cursor-pointer"
+                        title="Remove payment"
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={handleAddExtraPaymentRow}
+                className="inline-flex items-center gap-1 text-xs font-semibold text-primary hover:text-primary/80 cursor-pointer"
+              >
+                <Plus size={13} />
+                <span>{isTa ? 'கூடுதல் கட்டணப் பதிவு சேர்' : 'Add Another Payment Record'}</span>
+              </button>
+            </div>
+
             {/* Balance Due calculation summary */}
             <div className="bg-white p-3.5 rounded-xl border border-slate-200 flex items-center justify-between flex-wrap gap-3">
               <div>
@@ -1015,15 +1228,30 @@ export const AdminAddOrderModal: React.FC<AdminAddOrderModalProps> = ({
               </div>
             </div>
           </div>
+
+          {submitError && (
+            <div
+              role="alert"
+              className="bg-red-50 border border-red-200 text-red-700 rounded-xl px-4 py-3 text-xs sm:text-sm flex items-start gap-2.5"
+            >
+              <AlertTriangle size={16} className="flex-shrink-0 mt-0.5" />
+              <div className="space-y-0.5">
+                <p className="font-bold">
+                  {isTa ? 'ஆர்டர் சேமிப்பதில் பிழை' : 'Failed to Save Order'}
+                </p>
+                <p>{submitError}</p>
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Modal Footer with Actions */}
         <div className="px-6 py-4 border-t border-slate-100 bg-slate-50/80 flex flex-col sm:flex-row items-center justify-between gap-3">
           <button
             type="button"
-            onClick={onClose}
+            onClick={() => !saving && onClose()}
             disabled={saving}
-            className="w-full sm:w-auto px-5 py-2.5 rounded-xl text-sm font-semibold text-slate-600 hover:bg-slate-200 transition-colors cursor-pointer"
+            className="w-full sm:w-auto px-5 py-2.5 rounded-xl text-sm font-semibold text-slate-600 hover:bg-slate-200 transition-colors cursor-pointer disabled:opacity-50"
           >
             {isTa ? 'ரத்து செய்' : 'Cancel'}
           </button>
@@ -1033,9 +1261,12 @@ export const AdminAddOrderModal: React.FC<AdminAddOrderModalProps> = ({
               type="button"
               disabled={saving}
               onClick={() => handleSave(false)}
-              className="flex-1 sm:flex-none px-5 py-2.5 bg-slate-800 hover:bg-slate-900 text-white rounded-xl text-sm font-semibold shadow-sm transition-all cursor-pointer disabled:opacity-50"
+              className="flex-1 sm:flex-none px-5 py-2.5 bg-slate-800 hover:bg-slate-900 text-white rounded-xl text-sm font-semibold shadow-sm transition-all cursor-pointer disabled:opacity-50 inline-flex items-center justify-center gap-1.5"
             >
-              {saving ? (isTa ? 'சேமிக்கிறது...' : 'Saving...') : isTa ? 'ஆர்டரைச் சேமி' : 'Save Order'}
+              {saving && <Loader2 size={15} className="animate-spin" />}
+              <span>
+                {saving ? (isTa ? 'சேமிக்கிறது...' : 'Saving...') : isTa ? 'ஆர்டரைச் சேமி' : 'Save Order'}
+              </span>
             </button>
 
             <button
@@ -1044,7 +1275,7 @@ export const AdminAddOrderModal: React.FC<AdminAddOrderModalProps> = ({
               onClick={() => handleSave(true)}
               className="flex-1 sm:flex-none px-5 py-2.5 bg-primary hover:bg-primary/90 text-white rounded-xl text-sm font-semibold shadow-md hover:shadow-lg transition-all cursor-pointer flex items-center justify-center gap-1.5 disabled:opacity-50"
             >
-              <Sparkles size={16} />
+              {saving ? <Loader2 size={16} className="animate-spin" /> : <Sparkles size={16} />}
               <span>{isTa ? 'சேமித்து பார்க்க' : 'Save and View Order'}</span>
             </button>
           </div>

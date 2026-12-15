@@ -186,10 +186,14 @@ export interface AdminDish {
 }
 
 export interface Customer {
-  id: string;           // CUST-0001
+  id: string;           // Supabase UUID (or legacy CUST-XXXX in local offline mode)
+  customerCode?: string; // Human-friendly display code e.g. CUST-0001
   name: string;
   mobile: string;       // Normalized 10 digits
   alternativeMobile?: string;
+  address?: string;
+  city?: string;
+  pinCode?: string;
   email?: string;
   birthday?: string;    // YYYY-MM-DD
   anniversaryDate?: string; // YYYY-MM-DD

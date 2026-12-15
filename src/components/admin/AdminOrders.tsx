@@ -21,6 +21,7 @@ import {
   Loader2,
 } from 'lucide-react';
 import { orderService } from '../../services/orderService';
+import { customerService, formatCustomerDisplayId } from '../../services/customerService';
 import { invoiceService } from '../../services/invoiceService';
 import { kitchenSheetService } from '../../services/kitchenSheetService';
 import { generateInvoicePDF } from '../../utils/generateInvoicePDF';
@@ -730,7 +731,14 @@ const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose,
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                 <div>
                   <p className="text-slate-500 text-xs mb-0.5">{isTa ? 'வாடிக்கையாளர் பெயர்' : 'Customer Name'}</p>
-                  <p className="font-semibold text-slate-900">{order.customerName}</p>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <p className="font-semibold text-slate-900">{order.customerName}</p>
+                    {order.customerId && (
+                      <span className="text-[10px] font-mono bg-orange-100/70 text-primary px-1.5 py-0.5 rounded font-semibold">
+                        {formatCustomerDisplayId(order.customerId)}
+                      </span>
+                    )}
+                  </div>
                 </div>
                 <div>
                   <p className="text-slate-500 text-xs mb-0.5">{isTa ? 'கைப்பேசி எண்' : 'Mobile Number'}</p>
@@ -1662,15 +1670,22 @@ export const AdminOrders: React.FC<AdminOrdersProps> = ({ onOpenKitchenSheet: _o
   const [deleteConfirm, setDeleteConfirm] = useState<string | null>(null);
   const [expandedMobile, setExpandedMobile] = useState<string | null>(null);
   const [isAddOrderModalOpen, setIsAddOrderModalOpen] = useState(false);
+  const [listToast, setListToast] = useState('');
 
   const [isLoading, setIsLoading] = useState(false);
 
-  async function loadOrders() {
+  function showListToast(msg: string) {
+    setListToast(msg);
+    setTimeout(() => setListToast(''), 3500);
+  }
+
+  async function loadOrders(runMigration = false) {
     setIsLoading(true);
     try {
-      // 1. Auto-migrate any unmigrated local orders to Supabase
-      await orderService.migrateExistingOrdersToSupabase();
-      // 2. Fetch directly from Supabase
+      if (runMigration) {
+        await orderService.migrateExistingOrdersToSupabase();
+      }
+      // Fetch authoritatively from Supabase
       const synced = await orderService.syncFromSupabase();
       if (synced && Array.isArray(synced)) {
         setOrders(synced.sort(
@@ -1691,7 +1706,7 @@ export const AdminOrders: React.FC<AdminOrdersProps> = ({ onOpenKitchenSheet: _o
     }
   }
 
-  useEffect(() => { loadOrders(); }, []);
+  useEffect(() => { loadOrders(true); }, []);
 
   const filtered = orders.filter((o) => {
     const q = search.toLowerCase();
@@ -1717,6 +1732,15 @@ export const AdminOrders: React.FC<AdminOrdersProps> = ({ onOpenKitchenSheet: _o
 
   return (
     <div className="p-4 md:p-6 space-y-6">
+      {listToast && (
+        <div
+          role="status"
+          className="fixed top-4 right-4 z-[200] bg-slate-900 text-white px-5 py-3 rounded-xl shadow-xl flex items-center gap-2 text-sm"
+        >
+          <Check size={16} className="text-green-400" />
+          <span>{listToast}</span>
+        </div>
+      )}
       {/* Header with Prominent Add New Order Button */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
@@ -2040,7 +2064,22 @@ export const AdminOrders: React.FC<AdminOrdersProps> = ({ onOpenKitchenSheet: _o
           isOpen={isAddOrderModalOpen}
           onClose={() => setIsAddOrderModalOpen(false)}
           onOrderSaved={(newOrder, openDetail) => {
-            loadOrders();
+            // Immediately show the newly saved order and clear conflicting filters
+            setSearch('');
+            setStatusFilter('');
+            setSourceFilter('');
+            setDeliveryDateFilter('');
+            setOrders((prev) => [
+              newOrder,
+              ...prev.filter((o) => o.id !== newOrder.id),
+            ]);
+            showListToast(
+              isTa
+                ? `ஆர்டர் ${newOrder.orderNumber || newOrder.id} வெற்றிகரமாகச் சேமிக்கப்பட்டது!`
+                : `Order ${newOrder.orderNumber || newOrder.id} saved & linked to customer successfully!`
+            );
+            loadOrders(false);
+            customerService.syncFromSupabase().catch(() => {});
             if (openDetail) {
               setSelectedOrder(newOrder);
             }

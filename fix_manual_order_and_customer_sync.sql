@@ -421,6 +421,9 @@ BEGIN
 END;
 $$;
 
+REVOKE ALL ON FUNCTION public.recalculate_order_payment_summary(UUID) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.recalculate_order_payment_summary(UUID) TO authenticated;
+
 -- ------------------------------------------------------------------------------
 -- SECTION 6: SAFE CUSTOMER MATCH / CREATE HELPER (PRESERVES MARKETING CONSENT)
 -- ------------------------------------------------------------------------------
@@ -592,6 +595,9 @@ BEGIN
   RETURN NEXT;
 END;
 $$;
+
+-- Restrict helper to internal SECURITY DEFINER callers (`create_manual_order` & `submit_order`)
+REVOKE ALL ON FUNCTION public.resolve_or_create_customer(UUID, TEXT, TEXT, TEXT, TEXT, TEXT) FROM PUBLIC, anon, authenticated;
 
 -- ------------------------------------------------------------------------------
 -- SECTION 7: TRANSACTIONAL ADMIN MANUAL ORDER CREATION RPC
@@ -931,7 +937,7 @@ BEGIN
 END;
 $$;
 
-REVOKE ALL ON FUNCTION public.create_manual_order(JSONB) FROM anon;
+REVOKE ALL ON FUNCTION public.create_manual_order(JSONB) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.create_manual_order(JSONB) TO authenticated;
 
 -- ------------------------------------------------------------------------------

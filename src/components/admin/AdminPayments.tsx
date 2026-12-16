@@ -37,6 +37,7 @@ import {
   SUPPORTED_PAYMENT_METHODS,
 } from '../../utils/paymentCalculations';
 import { useLanguage } from '../../context/LanguageContext';
+import { subscribeAdminDataUpdated } from '../../utils/adminSync';
 import type { Order } from '../../types/admin';
 import type {
   BusinessExpense,
@@ -141,6 +142,9 @@ export const AdminPayments: React.FC = () => {
 
   useEffect(() => {
     refreshFinancialData();
+    return subscribeAdminDataUpdated(['payments', 'orders', 'invoices'], () => {
+      void refreshFinancialData();
+    });
   }, []);
 
   const handleSelectPreset = (preset: DateFilterPreset) => {

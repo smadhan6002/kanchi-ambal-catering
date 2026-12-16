@@ -19,11 +19,16 @@ import {
   FileText,
   ChefHat,
   Loader2,
+  Archive,
+  RotateCcw,
+  Ban,
 } from 'lucide-react';
-import { orderService } from '../../services/orderService';
+import { orderService, type OrderDeletionSafety } from '../../services/orderService';
 import { customerService, formatCustomerDisplayId } from '../../services/customerService';
 import { invoiceService } from '../../services/invoiceService';
 import { kitchenSheetService } from '../../services/kitchenSheetService';
+import { AdminToast, type AdminToastMessage, type AdminToastTone } from './AdminToast';
+import { subscribeAdminDataUpdated } from '../../utils/adminSync';
 import { generateInvoicePDF } from '../../utils/generateInvoicePDF';
 import {
   calculateOrderPaymentSummary,
@@ -106,6 +111,7 @@ interface OrderDetailProps {
   onClose: () => void;
   onUpdated: () => void;
   onOpenKitchenSheet: (order: Order) => void;
+  onRequestAction?: (action: 'cancel' | 'archive' | 'restore' | 'delete', order: Order) => void;
 }
 
 interface OrderFormSnapshot {
@@ -178,7 +184,13 @@ const createOrderSnapshot = (ord: Order): OrderFormSnapshot => {
   };
 };
 
-const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose, onUpdated, onOpenKitchenSheet }) => {
+const OrderDetail: React.FC<OrderDetailProps> = ({
+  order: initialOrder,
+  onClose,
+  onUpdated,
+  onOpenKitchenSheet,
+  onRequestAction,
+}) => {
   const { lang } = useLanguage();
   const isTa = lang === 'ta';
 
@@ -699,7 +711,7 @@ const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose,
                 <p className="text-xs text-slate-500 mt-0.5">Created: {formatDate(order.createdAt)}</p>
               </div>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 flex-wrap justify-end">
               <button
                 onClick={() => onOpenKitchenSheet(order)}
                 className="px-3 py-1.5 text-xs font-bold text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200/80 rounded-lg transition-colors cursor-pointer flex items-center gap-1.5"
@@ -724,6 +736,49 @@ const OrderDetail: React.FC<OrderDetailProps> = ({ order: initialOrder, onClose,
               </button>
             </div>
           </div>
+
+          {onRequestAction && (
+            <div className="px-6 py-2 bg-white border-b border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="text-slate-500 font-medium">
+                {isTa ? 'ஆர்டர் செயல்கள்:' : 'Order Actions:'}
+              </span>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {order.status !== 'Cancelled' && (
+                  <button
+                    type="button"
+                    onClick={() => onRequestAction('cancel', order)}
+                    className="px-2.5 py-1 rounded-lg bg-amber-50 text-amber-800 hover:bg-amber-100 border border-amber-200 font-semibold inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Ban size={12} /> {isTa ? 'ரத்து செய்' : 'Cancel Order'}
+                  </button>
+                )}
+                {order.isArchived ? (
+                  <button
+                    type="button"
+                    onClick={() => onRequestAction('restore', order)}
+                    className="px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-800 hover:bg-emerald-100 border border-emerald-200 font-semibold inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <RotateCcw size={12} /> {isTa ? 'மீட்டெடு' : 'Restore Order'}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => onRequestAction('archive', order)}
+                    className="px-2.5 py-1 rounded-lg bg-slate-100 text-slate-700 hover:bg-slate-200 border border-slate-200 font-semibold inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <Archive size={12} /> {isTa ? 'காப்பகப்படுத்து' : 'Archive Order'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => onRequestAction('delete', order)}
+                  className="px-2.5 py-1 rounded-lg bg-red-50 text-red-700 hover:bg-red-100 border border-red-200 font-semibold inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <Trash2 size={12} /> {isTa ? 'நிரந்தரமாக நீக்கு' : 'Permanently Delete'}
+                </button>
+              </div>
+            </div>
+          )}
 
           <div className="p-6 space-y-6 max-h-[82vh] overflow-y-auto">
             {/* Customer & Catering Function Location Info */}
@@ -1667,16 +1722,36 @@ export const AdminOrders: React.FC<AdminOrdersProps> = ({ onOpenKitchenSheet: _o
   const [deliveryDateFilter, setDeliveryDateFilter] = useState<string>('');
   const [selectedOrder, setSelectedOrder] = useState<Order | null>(null);
   const [kitchenSheetOrder, setKitchenSheetOrder] = useState<Order | null>(null);
-  const [deleteConfirm, setDeleteConfirm] = useState<string | null>(null);
+
+  // Separate explicit workflow modals (Cancel, Archive, Restore, Permanent Delete)
+  const [cancelTarget, setCancelTarget] = useState<Order | null>(null);
+  const [cancelReasonInput, setCancelReasonInput] = useState('');
+  const [markInvoicesCancelledOnCancel, setMarkInvoicesCancelledOnCancel] = useState(false);
+
+  const [archiveTarget, setArchiveTarget] = useState<Order | null>(null);
+  const [archiveReasonInput, setArchiveReasonInput] = useState('');
+
+  const [restoreTarget, setRestoreTarget] = useState<Order | null>(null);
+  const [restoreNextStatus, setRestoreNextStatus] = useState<OrderStatus>('Pending');
+
+  const [deleteTarget, setDeleteTarget] = useState<Order | null>(null);
+  const [deleteSafety, setDeleteSafety] = useState<OrderDeletionSafety | null>(null);
+  const [checkingDeleteSafety, setCheckingDeleteSafety] = useState(false);
+  const [confirmTestOrderCleanup, setConfirmTestOrderCleanup] = useState(false);
+
+  const [isActionBusy, setIsActionBusy] = useState(false);
+  const [modalError, setModalError] = useState('');
+
+  const [showArchivedOrders, setShowArchivedOrders] = useState(false);
   const [expandedMobile, setExpandedMobile] = useState<string | null>(null);
   const [isAddOrderModalOpen, setIsAddOrderModalOpen] = useState(false);
-  const [listToast, setListToast] = useState('');
+  const [listToast, setListToast] = useState<AdminToastMessage | null>(null);
 
   const [isLoading, setIsLoading] = useState(false);
 
-  function showListToast(msg: string) {
-    setListToast(msg);
-    setTimeout(() => setListToast(''), 3500);
+  function showListToast(text: string, type: AdminToastTone = 'success') {
+    setListToast({ text, type });
+    setTimeout(() => setListToast(null), 4000);
   }
 
   async function loadOrders(runMigration = false) {
@@ -1706,9 +1781,23 @@ export const AdminOrders: React.FC<AdminOrdersProps> = ({ onOpenKitchenSheet: _o
     }
   }
 
-  useEffect(() => { loadOrders(true); }, []);
+  useEffect(() => {
+    void loadOrders(true);
+    return subscribeAdminDataUpdated(['orders', 'customers', 'invoices', 'payments', 'kitchen'], () => {
+      void loadOrders(false);
+    });
+  }, []);
+
+  const archivedCount = orders.filter((o) => Boolean(o.isArchived)).length;
+  const activeOrdersCount = orders.length - archivedCount;
 
   const filtered = orders.filter((o) => {
+    if (showArchivedOrders) {
+      if (!o.isArchived) return false;
+    } else if (o.isArchived && statusFilter !== 'Cancelled') {
+      return false;
+    }
+
     const q = search.toLowerCase();
     const matchSearch =
       !q ||
@@ -1724,32 +1813,219 @@ export const AdminOrders: React.FC<AdminOrdersProps> = ({ onOpenKitchenSheet: _o
     return matchSearch && matchStatus && matchSource && matchDate;
   });
 
-  async function handleDelete(id: string) {
-    await orderService.delete(id);
-    await loadOrders();
-    setDeleteConfirm(null);
+  async function refreshRelatedAfterOrderMutation() {
+    await loadOrders(false);
+    await Promise.all([
+      customerService.syncFromSupabase().catch(() => {}),
+      invoiceService.syncFromSupabase().catch(() => {}),
+    ]);
+  }
+
+  function openCancelModal(order: Order) {
+    setCancelReasonInput(order.cancellationReason || '');
+    setMarkInvoicesCancelledOnCancel(false);
+    setModalError('');
+    setCancelTarget(order);
+  }
+
+  function openArchiveModal(order: Order) {
+    setArchiveReasonInput(order.cancellationReason || '');
+    setModalError('');
+    setArchiveTarget(order);
+  }
+
+  function openRestoreModal(order: Order) {
+    setRestoreNextStatus(order.status === 'Cancelled' ? 'Pending' : order.status);
+    setModalError('');
+    setRestoreTarget(order);
+  }
+
+  async function openDeleteModal(order: Order) {
+    setDeleteTarget(order);
+    setDeleteSafety(null);
+    setModalError('');
+    setConfirmTestOrderCleanup(false);
+    setCheckingDeleteSafety(true);
+    try {
+      const safety = await orderService.inspectOrderDeletionSafety(order.id);
+      setDeleteSafety(safety);
+    } catch (err: any) {
+      console.error('[AdminOrders] Failed to inspect order deletion safety:', err);
+      const msg =
+        err?.message ||
+        (isTa
+          ? 'ஆர்டரின் நிதி மற்றும் கட்டண நிலைகளை சரிபார்க்க முடியவில்லை.'
+          : 'Unable to verify order payment and invoice records from Supabase.');
+      setModalError(msg);
+      showListToast(msg, 'error');
+    } finally {
+      setCheckingDeleteSafety(false);
+    }
+  }
+
+  async function handleConfirmCancelOrder() {
+    if (!cancelTarget || isActionBusy) return;
+    setIsActionBusy(true);
+    setModalError('');
+    try {
+      const res = await orderService.cancelOrderSafely(
+        cancelTarget.id,
+        cancelReasonInput,
+        markInvoicesCancelledOnCancel
+      );
+      await refreshRelatedAfterOrderMutation();
+      if (selectedOrder?.id === cancelTarget.id) {
+        const refreshed = orderService.getById(cancelTarget.id);
+        setSelectedOrder(refreshed || null);
+      }
+      setCancelTarget(null);
+      showListToast(
+        isTa
+          ? `ஆர்டர் ${res.orderNumber} ரத்து செய்யப்பட்டது (கட்டண வரலாறு பாதுகாக்கப்பட்டது).`
+          : `Order ${res.orderNumber} cancelled. All payment records remain preserved.`,
+        'success'
+      );
+    } catch (err: any) {
+      const msg = err?.message || 'Failed to cancel order in Supabase.';
+      setModalError(msg);
+      showListToast(msg, 'error');
+    } finally {
+      setIsActionBusy(false);
+    }
+  }
+
+  async function handleConfirmArchiveOrder() {
+    if (!archiveTarget || isActionBusy) return;
+    setIsActionBusy(true);
+    setModalError('');
+    try {
+      const res = await orderService.archiveOrderSafely(archiveTarget.id, archiveReasonInput);
+      await refreshRelatedAfterOrderMutation();
+      if (selectedOrder?.id === archiveTarget.id) setSelectedOrder(null);
+      setArchiveTarget(null);
+      showListToast(
+        isTa
+          ? `ஆர்டர் ${res.orderNumber} காப்பகத்திற்கு மாற்றப்பட்டது.`
+          : `Order ${res.orderNumber} archived (financial & customer records preserved).`,
+        'success'
+      );
+    } catch (err: any) {
+      const msg = err?.message || 'Failed to archive order in Supabase.';
+      setModalError(msg);
+      showListToast(msg, 'error');
+    } finally {
+      setIsActionBusy(false);
+    }
+  }
+
+  async function handleConfirmRestoreOrder() {
+    if (!restoreTarget || isActionBusy) return;
+    setIsActionBusy(true);
+    setModalError('');
+    try {
+      const res = await orderService.restoreOrderSafely(restoreTarget.id, restoreNextStatus);
+      await refreshRelatedAfterOrderMutation();
+      if (selectedOrder?.id === restoreTarget.id) {
+        const refreshed = orderService.getById(restoreTarget.id);
+        setSelectedOrder(refreshed || null);
+      }
+      if (orderService.getAll().filter((o) => Boolean(o.isArchived)).length === 0) {
+        setShowArchivedOrders(false);
+      }
+      setRestoreTarget(null);
+      showListToast(
+        isTa
+          ? `ஆர்டர் ${res.orderNumber} செயலில் உள்ள ஆர்டர்களுக்கு மீட்டெடுக்கப்பட்டது.`
+          : `Order ${res.orderNumber} restored to active orders.`,
+        'success'
+      );
+    } catch (err: any) {
+      const msg = err?.message || 'Failed to restore order in Supabase.';
+      setModalError(msg);
+      showListToast(msg, 'error');
+    } finally {
+      setIsActionBusy(false);
+    }
+  }
+
+  async function handleConfirmPermanentDelete() {
+    if (!deleteTarget || isActionBusy || checkingDeleteSafety || !deleteSafety) return;
+    if (!deleteSafety.canHardDelete && !confirmTestOrderCleanup) {
+      const warnMsg = isTa
+        ? 'கட்டணங்கள் அல்லது செயலில் உள்ள ரசீதுகள் இருப்பதால் நேரடியாக நீக்க முடியாது. சோதனை நீக்கத்தை உறுதிப்படுத்தவும் அல்லது Cancel/Archive பயன்படுத்தவும்.'
+        : 'Related financial records prevent direct deletion. Check the test-cleanup confirmation box or use Cancel / Archive instead.';
+      setModalError(warnMsg);
+      showListToast(warnMsg, 'warning');
+      return;
+    }
+
+    setIsActionBusy(true);
+    setModalError('');
+    try {
+      const res = await orderService.deleteOrderSafely(deleteTarget.id, {
+        confirmTestCleanup: confirmTestOrderCleanup,
+      });
+      await refreshRelatedAfterOrderMutation();
+      if (selectedOrder?.id === deleteTarget.id) setSelectedOrder(null);
+      setDeleteTarget(null);
+      setDeleteSafety(null);
+      setConfirmTestOrderCleanup(false);
+      showListToast(
+        isTa
+          ? `ஆர்டர் ${res.orderNumber} நிரந்தரமாக நீக்கப்பட்டது.`
+          : 'Order deleted successfully.',
+        'success'
+      );
+    } catch (err: any) {
+      console.error('[AdminOrders] Permanent order deletion error:', err);
+      const msg =
+        err?.message ||
+        (isTa
+          ? 'ஆர்டரை நீக்க முடியவில்லை. தயவுசெய்து மீண்டும் முயற்சிக்கவும்.'
+          : 'Failed to permanently delete order in Supabase. Please check permissions and retry.');
+      setModalError(msg);
+      showListToast(
+        msg,
+        msg.includes('FINANCIAL_RECORDS_EXIST') || msg.includes('PROTECTED') ? 'warning' : 'error'
+      );
+    } finally {
+      setIsActionBusy(false);
+    }
   }
 
   return (
     <div className="p-4 md:p-6 space-y-6">
-      {listToast && (
-        <div
-          role="status"
-          className="fixed top-4 right-4 z-[200] bg-slate-900 text-white px-5 py-3 rounded-xl shadow-xl flex items-center gap-2 text-sm"
-        >
-          <Check size={16} className="text-green-400" />
-          <span>{listToast}</span>
-        </div>
-      )}
+      <AdminToast toast={listToast} onDismiss={() => setListToast(null)} />
       {/* Header with Prominent Add New Order Button */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
           <h2 className="text-xl font-bold text-slate-900">
             {isTa ? 'ஆர்டர்கள் மேலாண்மை' : 'Orders'}
           </h2>
-          <p className="text-sm text-slate-500 mt-0.5">
-            {orders.length} {isTa ? 'மொத்த ஆர்டர்கள்' : 'total order(s)'}
-          </p>
+          <div className="flex flex-wrap items-center gap-2 mt-0.5">
+            <p className="text-sm text-slate-500">
+              {activeOrdersCount} {isTa ? 'செயலில் உள்ள ஆர்டர்கள்' : 'order(s)'}
+            </p>
+            {(archivedCount > 0 || showArchivedOrders) && (
+              <button
+                type="button"
+                onClick={() => setShowArchivedOrders((prev) => !prev)}
+                className={`text-xs font-semibold px-2.5 py-0.5 rounded-full border transition-colors cursor-pointer ${
+                  showArchivedOrders
+                    ? 'bg-slate-800 text-white border-slate-800'
+                    : 'bg-slate-100 text-slate-600 border-slate-200 hover:bg-slate-200'
+                }`}
+              >
+                {showArchivedOrders
+                  ? isTa
+                    ? `காப்பக ஆர்டர்களை மறை (${archivedCount})`
+                    : `Hide Archived (${archivedCount})`
+                  : isTa
+                  ? `காப்பக ஆர்டர்களைக் காட்டு (${archivedCount})`
+                  : `Show Archived (${archivedCount})`}
+              </button>
+            )}
+          </div>
         </div>
 
         <button
@@ -1908,9 +2184,16 @@ export const AdminOrders: React.FC<AdminOrdersProps> = ({ onOpenKitchenSheet: _o
                           </div>
                         </td>
                         <td className="px-5 py-3.5">
-                          <span className={`inline-flex px-2.5 py-1 rounded-full text-xs font-semibold ${statusColor[order.status]}`}>
-                            {order.status}
-                          </span>
+                          <div className="flex flex-wrap items-center gap-1">
+                            <span className={`inline-flex px-2.5 py-1 rounded-full text-xs font-semibold ${statusColor[order.status]}`}>
+                              {order.status}
+                            </span>
+                            {order.isArchived && (
+                              <span className="inline-flex px-2 py-0.5 rounded-full text-[10px] font-semibold bg-slate-200 text-slate-700">
+                                {isTa ? 'காப்பகம்' : 'Archived'}
+                              </span>
+                            )}
+                          </div>
                           {(() => {
                             const kStatus = kitchenSheetService.getByOrderId(order.id)?.status || order.kitchenSheetStatus;
                             if (!kStatus) return null;
@@ -1933,26 +2216,55 @@ export const AdminOrders: React.FC<AdminOrdersProps> = ({ onOpenKitchenSheet: _o
                           })()}
                         </td>
                         <td className="px-5 py-3.5 text-right">
-                          <div className="flex items-center justify-end gap-1.5">
-                            <button
-                              onClick={() => setKitchenSheetOrder(order)}
-                              className="px-2.5 py-1 text-xs font-bold text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200/80 rounded-lg transition-colors cursor-pointer flex items-center gap-1"
-                              title="Generate / View Kitchen Order Sheet"
-                            >
-                              <ChefHat size={14} />
-                              <span className="hidden xl:inline">Kitchen Sheet</span>
-                            </button>
+                          <div className="flex items-center justify-end gap-1">
+                            {!order.isArchived && (
+                              <button
+                                onClick={() => setKitchenSheetOrder(order)}
+                                className="px-2.5 py-1 text-xs font-bold text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200/80 rounded-lg transition-colors cursor-pointer flex items-center gap-1"
+                                title="Generate / View Kitchen Order Sheet"
+                              >
+                                <ChefHat size={14} />
+                                <span className="hidden xl:inline">Kitchen Sheet</span>
+                              </button>
+                            )}
                             <button
                               onClick={() => setSelectedOrder(order)}
                               className="p-1.5 text-slate-500 hover:text-primary hover:bg-blue-50 rounded-lg transition-colors cursor-pointer"
-                              title="View Details"
+                              title={isTa ? 'விவரங்கள்' : 'View Details'}
                             >
                               <Eye size={16} />
                             </button>
+                            {!order.isArchived && order.status !== 'Cancelled' && (
+                              <button
+                                onClick={() => openCancelModal(order)}
+                                className="p-1.5 text-amber-600 hover:text-amber-800 hover:bg-amber-50 rounded-lg transition-colors cursor-pointer"
+                                title={isTa ? 'ஆர்டரை ரத்து செய்' : 'Cancel Order'}
+                              >
+                                <Ban size={15} />
+                              </button>
+                            )}
+                            {order.isArchived ? (
+                              <button
+                                onClick={() => openRestoreModal(order)}
+                                className="px-2 py-1 text-xs font-semibold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-lg transition-colors cursor-pointer inline-flex items-center gap-1"
+                                title={isTa ? 'ஆர்டரை மீட்டெடு' : 'Restore Order'}
+                              >
+                                <RotateCcw size={13} />
+                                <span>{isTa ? 'மீட்டெடு' : 'Restore'}</span>
+                              </button>
+                            ) : (
+                              <button
+                                onClick={() => openArchiveModal(order)}
+                                className="p-1.5 text-slate-500 hover:text-slate-800 hover:bg-slate-100 rounded-lg transition-colors cursor-pointer"
+                                title={isTa ? 'காப்பகப்படுத்து' : 'Archive Order'}
+                              >
+                                <Archive size={15} />
+                              </button>
+                            )}
                             <button
-                              onClick={() => setDeleteConfirm(order.id)}
+                              onClick={() => openDeleteModal(order)}
                               className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors cursor-pointer"
-                              title="Delete Order"
+                              title={isTa ? 'ஆர்டரை நீக்கவும்' : 'Delete Order'}
                             >
                               <Trash2 size={16} />
                             </button>
@@ -1993,10 +2305,15 @@ export const AdminOrders: React.FC<AdminOrdersProps> = ({ onOpenKitchenSheet: _o
                       </div>
                       <p className="text-sm font-bold text-slate-900 mt-1">{order.customerName}</p>
                     </div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-1.5">
                       <span className={`inline-flex px-2 py-0.5 rounded-full text-xs font-medium ${statusColor[order.status]}`}>
                         {order.status}
                       </span>
+                      {order.isArchived && (
+                        <span className="inline-flex px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-slate-200 text-slate-700">
+                          {isTa ? 'காப்பகம்' : 'Archived'}
+                        </span>
+                      )}
                       {expandedMobile === order.id ? <ChevronUp size={16} className="text-slate-400" /> : <ChevronDown size={16} className="text-slate-400" />}
                     </div>
                   </div>
@@ -2028,23 +2345,52 @@ export const AdminOrders: React.FC<AdminOrdersProps> = ({ onOpenKitchenSheet: _o
                           <strong className="text-slate-900">₹{balance.toLocaleString('en-IN')}</strong>
                         </p>
                       </div>
-                      <div className="flex gap-2 pt-2">
-                        <button
-                          onClick={() => setKitchenSheetOrder(order)}
-                          className="flex-1 flex items-center justify-center gap-1.5 bg-amber-50 text-amber-800 border border-amber-200/80 py-2 rounded-xl text-xs font-bold cursor-pointer"
-                        >
-                          <ChefHat size={14} /> Kitchen Sheet
-                        </button>
+                      <div className="flex flex-wrap gap-2 pt-2">
+                        {!order.isArchived && (
+                          <button
+                            onClick={() => setKitchenSheetOrder(order)}
+                            className="flex-1 flex items-center justify-center gap-1.5 bg-amber-50 text-amber-800 border border-amber-200/80 py-2 rounded-xl text-xs font-bold cursor-pointer"
+                          >
+                            <ChefHat size={14} /> Kitchen Sheet
+                          </button>
+                        )}
                         <button
                           onClick={() => setSelectedOrder(order)}
                           className="flex-1 flex items-center justify-center gap-1.5 bg-blue-50 text-primary py-2 rounded-xl text-xs font-semibold cursor-pointer"
                         >
                           <Eye size={14} /> Details
                         </button>
+                        {order.isArchived ? (
+                          <button
+                            onClick={() => openRestoreModal(order)}
+                            className="flex-1 flex items-center justify-center gap-1.5 bg-emerald-50 text-emerald-700 border border-emerald-200 py-2 rounded-xl text-xs font-semibold cursor-pointer"
+                          >
+                            <RotateCcw size={14} /> Restore
+                          </button>
+                        ) : (
+                          <>
+                            {order.status !== 'Cancelled' && (
+                              <button
+                                onClick={() => openCancelModal(order)}
+                                className="p-2 bg-amber-50 text-amber-700 rounded-xl text-xs font-semibold cursor-pointer"
+                                title={isTa ? 'ரத்து செய்' : 'Cancel Order'}
+                              >
+                                <Ban size={14} />
+                              </button>
+                            )}
+                            <button
+                              onClick={() => openArchiveModal(order)}
+                              className="p-2 bg-slate-100 text-slate-700 rounded-xl text-xs font-semibold cursor-pointer"
+                              title={isTa ? 'காப்பகப்படுத்து' : 'Archive Order'}
+                            >
+                              <Archive size={14} />
+                            </button>
+                          </>
+                        )}
                         <button
-                          onClick={() => setDeleteConfirm(order.id)}
+                          onClick={() => openDeleteModal(order)}
                           className="p-2 bg-red-50 text-red-600 rounded-xl text-xs font-semibold cursor-pointer"
-                          title="Delete"
+                          title={isTa ? 'ஆர்டரை நீக்கவும்' : 'Delete Order'}
                         >
                           <Trash2 size={14} />
                         </button>
@@ -2094,6 +2440,12 @@ export const AdminOrders: React.FC<AdminOrdersProps> = ({ onOpenKitchenSheet: _o
           order={selectedOrder}
           onClose={() => setSelectedOrder(null)}
           onOpenKitchenSheet={(ord) => setKitchenSheetOrder(ord)}
+          onRequestAction={(action, ord) => {
+            if (action === 'cancel') openCancelModal(ord);
+            else if (action === 'archive') openArchiveModal(ord);
+            else if (action === 'restore') openRestoreModal(ord);
+            else if (action === 'delete') void openDeleteModal(ord);
+          }}
           onUpdated={() => {
             loadOrders();
             const updated = orderService.getById(selectedOrder.id);
@@ -2118,29 +2470,413 @@ export const AdminOrders: React.FC<AdminOrdersProps> = ({ onOpenKitchenSheet: _o
         />
       )}
 
-      {/* Delete Confirm */}
-      {deleteConfirm && (
-        <div className="fixed inset-0 z-[110] flex items-center justify-center p-4">
-          <div className="absolute inset-0 bg-slate-900/50 backdrop-blur-sm" onClick={() => setDeleteConfirm(null)} />
-          <div className="relative bg-white rounded-2xl shadow-2xl w-full max-w-sm p-6">
-            <h3 className="font-semibold text-slate-900 mb-2">Delete Order</h3>
-            <p className="text-sm text-slate-600 mb-5">
-              Are you sure you want to delete order <strong>{deleteConfirm}</strong>? This cannot be undone.
+      {/* Cancel Order Confirm Modal (Does NOT archive or erase payments) */}
+      {cancelTarget && (
+        <div className="fixed inset-0 z-[115] flex items-center justify-center p-4" role="dialog" aria-modal="true">
+          <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm" onClick={() => !isActionBusy && setCancelTarget(null)} />
+          <div className="relative bg-white rounded-2xl shadow-2xl w-full max-w-md p-6 z-10 space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="p-2.5 rounded-xl bg-amber-100 text-amber-700 shrink-0"><Ban size={20} /></div>
+              <div>
+                <h3 className="font-bold text-slate-900 text-base">
+                  {isTa ? 'ஆர்டரை ரத்து செய்யவா?' : 'Cancel Order'}
+                </h3>
+                <p className="text-xs font-mono font-semibold text-slate-500">
+                  {cancelTarget.orderNumber || cancelTarget.id} · {cancelTarget.customerName}
+                </p>
+              </div>
+            </div>
+            <p className="text-sm text-slate-600">
+              {isTa
+                ? 'இது ஆர்டரின் நிலையை ரத்து செய்யப்பட்டது (Cancelled) என மாற்றும். கட்டணப் பதிவுகள், விலைப்பட்டியல்கள் மற்றும் வாடிக்கையாளர் விவரங்கள் பாதுகாக்கப்படும்; சமையல் பட்டியலில் இருந்து நீக்கப்படும்.'
+                : 'This marks the order status as Cancelled and removes it from active sales balances and Kitchen Sheets. Payment history, invoices, and the customer profile will be preserved.'}
             </p>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                {isTa ? 'ரத்து செய்வதற்கான காரணம் (விருப்பம்)' : 'Cancellation reason (optional)'}
+              </label>
+              <input
+                type="text"
+                value={cancelReasonInput}
+                disabled={isActionBusy}
+                onChange={(e) => setCancelReasonInput(e.target.value)}
+                placeholder={isTa ? 'எ.கா. நிகழ்ச்சி ரத்து செய்யப்பட்டது' : 'e.g. Customer cancelled event'}
+                className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs"
+              />
+            </div>
+            {cancelTarget.invoiceGenerated && (
+              <label className="flex items-start gap-2 text-xs text-slate-700 cursor-pointer bg-slate-50 p-2.5 rounded-xl border border-slate-200">
+                <input
+                  type="checkbox"
+                  checked={markInvoicesCancelledOnCancel}
+                  disabled={isActionBusy}
+                  onChange={(e) => setMarkInvoicesCancelledOnCancel(e.target.checked)}
+                  className="mt-0.5 rounded"
+                />
+                <span>
+                  {isTa
+                    ? 'தொடர்புடைய செயலில் உள்ள ரசீதை ரத்து செய்யப்பட்டது எனக் குறிக்கவும் (பணம் செலுத்திய வரலாறு பாதுகாக்கப்படும்)'
+                    : 'Also mark linked active invoice(s) as Cancelled (payment history stays preserved)'}
+                </span>
+              </label>
+            )}
+            {modalError && <div role="alert" className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-800">{modalError}</div>}
             <div className="flex gap-3">
-              <button
-                onClick={() => setDeleteConfirm(null)}
-                className="flex-1 py-2.5 border border-slate-300 rounded-xl text-sm text-slate-700 hover:bg-slate-50 cursor-pointer"
-              >
-                Cancel
+              <button type="button" disabled={isActionBusy} onClick={() => setCancelTarget(null)} className="flex-1 py-2.5 border border-slate-300 rounded-xl text-sm text-slate-700">
+                {isTa ? 'மூடு' : 'Back'}
               </button>
               <button
-                onClick={() => handleDelete(deleteConfirm)}
-                className="flex-1 py-2.5 bg-red-600 hover:bg-red-700 text-white rounded-xl text-sm font-medium cursor-pointer"
+                type="button"
+                disabled={isActionBusy}
+                onClick={handleConfirmCancelOrder}
+                className="flex-1 py-2.5 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer"
               >
-                Delete
+                {isActionBusy && <Loader2 size={14} className="animate-spin" />}
+                {isActionBusy ? (isTa ? 'ரத்து செய்கிறது...' : 'Cancelling...') : (isTa ? 'ரத்து செய்' : 'Cancel Order')}
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Archive Order Confirm Modal */}
+      {archiveTarget && (
+        <div className="fixed inset-0 z-[115] flex items-center justify-center p-4" role="dialog" aria-modal="true">
+          <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm" onClick={() => !isActionBusy && setArchiveTarget(null)} />
+          <div className="relative bg-white rounded-2xl shadow-2xl w-full max-w-md p-6 z-10 space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="p-2.5 rounded-xl bg-slate-100 text-slate-700 shrink-0"><Archive size={20} /></div>
+              <div>
+                <h3 className="font-bold text-slate-900 text-base">
+                  {isTa ? 'ஆர்டரை காப்பகப்படுத்தவா?' : 'Archive Order'}
+                </h3>
+                <p className="text-xs font-mono font-semibold text-slate-500">
+                  {archiveTarget.orderNumber || archiveTarget.id} · {archiveTarget.customerName}
+                </p>
+              </div>
+            </div>
+            <p className="text-sm text-slate-600">
+              {isTa
+                ? 'இது செயலில் உள்ள பட்டியலில் இருந்து ஆர்டரை காப்பகத்திற்கு நகர்த்தும். அனைத்து கட்டணங்கள், ரசீதுகள் மற்றும் ஆர்டர் நிலை அப்படியே பாதுகாக்கப்படும்; எப்போது வேண்டுமானாலும் மீட்டெடுக்கலாம்.'
+                : 'Moves this order out of the main active list into Show Archived. All payments, invoices, order status, and customer history remain preserved and can be restored anytime.'}
+            </p>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                {isTa ? 'குறிப்பு (விருப்பம்)' : 'Archive note (optional)'}
+              </label>
+              <input
+                type="text"
+                value={archiveReasonInput}
+                disabled={isActionBusy}
+                onChange={(e) => setArchiveReasonInput(e.target.value)}
+                placeholder="e.g. Old completed event / Closed record"
+                className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs"
+              />
+            </div>
+            {modalError && <div role="alert" className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-800">{modalError}</div>}
+            <div className="flex gap-3">
+              <button type="button" disabled={isActionBusy} onClick={() => setArchiveTarget(null)} className="flex-1 py-2.5 border border-slate-300 rounded-xl text-sm text-slate-700">
+                {isTa ? 'ரத்து' : 'Cancel'}
+              </button>
+              <button
+                type="button"
+                disabled={isActionBusy}
+                onClick={handleConfirmArchiveOrder}
+                className="flex-1 py-2.5 bg-slate-800 hover:bg-slate-900 text-white rounded-xl text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer"
+              >
+                {isActionBusy && <Loader2 size={14} className="animate-spin" />}
+                {isActionBusy ? (isTa ? 'காப்பகப்படுத்துகிறது...' : 'Archiving...') : (isTa ? 'காப்பகப்படுத்து' : 'Archive Order')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Restore Archived Order Modal */}
+      {restoreTarget && (
+        <div className="fixed inset-0 z-[115] flex items-center justify-center p-4" role="dialog" aria-modal="true">
+          <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-sm" onClick={() => !isActionBusy && setRestoreTarget(null)} />
+          <div className="relative bg-white rounded-2xl shadow-2xl w-full max-w-md p-6 z-10 space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="p-2.5 rounded-xl bg-emerald-100 text-emerald-700 shrink-0"><RotateCcw size={20} /></div>
+              <div>
+                <h3 className="font-bold text-slate-900 text-base">
+                  {isTa ? 'ஆர்டரை மீட்டெடுக்கவா?' : 'Restore Order from Archive'}
+                </h3>
+                <p className="text-xs font-mono font-semibold text-slate-500">
+                  {restoreTarget.orderNumber || restoreTarget.id} · {restoreTarget.customerName}
+                </p>
+              </div>
+            </div>
+            <p className="text-sm text-slate-600">
+              {isTa
+                ? 'இந்த ஆர்டர் மீண்டும் செயலில் உள்ள ஆர்டர்கள் மற்றும் சமையல் தாள் பட்டியலில் காட்டப்படும்.'
+                : 'Restores this order to active Orders and Kitchen Sheets while preserving all items and payments.'}
+            </p>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                {isTa ? 'மீட்டெடுத்த பின் ஆர்டர் நிலை' : 'Status after restore'}
+              </label>
+              <select
+                value={restoreNextStatus}
+                disabled={isActionBusy}
+                onChange={(e) => setRestoreNextStatus(e.target.value as OrderStatus)}
+                className="w-full px-3 py-2 border border-slate-300 rounded-xl text-sm bg-white"
+              >
+                {ORDER_STATUSES.filter((s) => s !== 'Cancelled').map((s) => (
+                  <option key={s} value={s}>{s}</option>
+                ))}
+              </select>
+            </div>
+            {modalError && <div role="alert" className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-800">{modalError}</div>}
+            <div className="flex gap-3">
+              <button type="button" disabled={isActionBusy} onClick={() => setRestoreTarget(null)} className="flex-1 py-2.5 border border-slate-300 rounded-xl text-sm text-slate-700">
+                {isTa ? 'ரத்து' : 'Cancel'}
+              </button>
+              <button
+                type="button"
+                disabled={isActionBusy}
+                onClick={handleConfirmRestoreOrder}
+                className="flex-1 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer"
+              >
+                {isActionBusy && <Loader2 size={14} className="animate-spin" />}
+                {isActionBusy ? (isTa ? 'மீட்டெடுக்கிறது...' : 'Restoring...') : (isTa ? 'மீட்டெடு' : 'Restore Order')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Permanent Delete Order Confirm Modal (NEVER silently converts to Archive) */}
+      {deleteTarget && (
+        <div
+          className="fixed inset-0 z-[120] flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-order-modal-title"
+        >
+          <div
+            className="absolute inset-0 bg-slate-900/50 backdrop-blur-sm"
+            onClick={() => {
+              if (!isActionBusy) {
+                setDeleteTarget(null);
+                setDeleteSafety(null);
+                setModalError('');
+              }
+            }}
+          />
+          <div className="relative bg-white rounded-2xl shadow-2xl w-full max-w-md p-6 z-10">
+            <div className="flex items-start gap-3 mb-3">
+              <div
+                className={`p-2.5 rounded-xl shrink-0 ${
+                  deleteSafety && !deleteSafety.canHardDelete
+                    ? 'bg-amber-100 text-amber-700'
+                    : 'bg-red-100 text-red-600'
+                }`}
+              >
+                <AlertTriangle size={20} />
+              </div>
+              <div className="min-w-0 flex-1">
+                <h3
+                  id="delete-order-modal-title"
+                  className="font-bold text-slate-900 text-base leading-snug"
+                >
+                  {isTa ? 'ஆர்டரை நிரந்தரமாக நீக்கவும்' : 'Permanently Delete Order'}
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5 font-mono font-semibold">
+                  {deleteTarget.orderNumber || deleteTarget.id}
+                </p>
+              </div>
+            </div>
+
+            {checkingDeleteSafety ? (
+              <div className="py-5 flex items-center justify-center gap-2.5 text-sm text-slate-600">
+                <Loader2 size={18} className="animate-spin text-primary" />
+                <span>
+                  {isTa
+                    ? 'ஆர்டர், கட்டணம் மற்றும் விலைப்பட்டியல் விவரங்கள் சரிபார்க்கப்படுகின்றன...'
+                    : 'Inspecting items, payments & invoice records...'}
+                </span>
+              </div>
+            ) : modalError && !deleteSafety ? (
+              <div className="space-y-4">
+                <div
+                  role="alert"
+                  className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs sm:text-sm text-red-800"
+                >
+                  {modalError}
+                </div>
+                <div className="flex gap-3">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDeleteTarget(null);
+                      setModalError('');
+                    }}
+                    className="flex-1 py-2.5 border border-slate-300 rounded-xl text-sm text-slate-700 hover:bg-slate-50 cursor-pointer"
+                  >
+                    {isTa ? 'மூடு' : 'Cancel'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openDeleteModal(deleteTarget)}
+                    className="flex-1 py-2.5 bg-slate-800 hover:bg-slate-900 text-white rounded-xl text-sm font-medium cursor-pointer"
+                  >
+                    {isTa ? 'மீண்டும் முயற்சி' : 'Retry'}
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <>
+                <div className="text-sm text-slate-600 space-y-2.5 mb-4">
+                  <p>
+                    {isTa ? (
+                      <>
+                        ஆர்டர் <strong className="text-slate-900 font-mono">{deleteSafety?.orderNumber}</strong>
+                      </>
+                    ) : (
+                      <>
+                        Order <strong className="text-slate-900 font-mono">{deleteSafety?.orderNumber}</strong>
+                      </>
+                    )}{' '}
+                    — <strong>{deleteTarget.customerName}</strong>
+                  </p>
+
+                  {/* Dependency summary pills */}
+                  {deleteSafety && (
+                    <div className="grid grid-cols-3 gap-2 text-center bg-slate-50 p-2.5 rounded-xl border border-slate-200 text-xs">
+                      <div>
+                        <span className="block text-[10px] text-slate-500">Items</span>
+                        <strong className="text-slate-900">{deleteSafety.itemsCount}</strong>
+                      </div>
+                      <div>
+                        <span className="block text-[10px] text-slate-500">Payments</span>
+                        <strong className={deleteSafety.paymentCount > 0 ? 'text-amber-700' : 'text-slate-900'}>
+                          {deleteSafety.paymentCount} ({formatInrCurrency(deleteSafety.paidAmount)})
+                        </strong>
+                      </div>
+                      <div>
+                        <span className="block text-[10px] text-slate-500">Invoices</span>
+                        <strong className={deleteSafety.activeInvoiceCount > 0 ? 'text-amber-700' : 'text-slate-900'}>
+                          {deleteSafety.invoiceCount}
+                        </strong>
+                      </div>
+                    </div>
+                  )}
+
+                  {deleteSafety?.canHardDelete ? (
+                    <p className="text-xs text-red-700 bg-red-50 border border-red-100 rounded-lg px-3 py-2">
+                      {isTa
+                        ? 'இந்த செயலை மாற்ற முடியாது. ஆர்டர் மற்றும் உணவுப் பட்டியல் நிரந்தரமாக நீக்கப்படும் (வாடிக்கையாளர் சுயவிவரம் பாதுகாக்கப்படும்).'
+                        : 'This will permanently delete the order, its items, and kitchen sheet from Supabase. This action cannot be undone. Customer profile stays preserved.'}
+                    </p>
+                  ) : (
+                    <div className="bg-amber-50 border border-amber-200 rounded-xl p-3 text-xs text-amber-900 space-y-2">
+                      <p className="font-semibold">
+                        {isTa
+                          ? 'எச்சரிக்கை: நிதி அல்லது செயலில் உள்ள விலைப்பட்டியல் பதிவுகள் உள்ளன.'
+                          : 'Warning: Payments or active invoice records are linked to this order.'}
+                      </p>
+                      <p>
+                        {isTa
+                          ? 'நிரந்தரமாக நீக்குவது ஆர்டரை காப்பகப்படுத்தாது. கணக்கு வரலாற்றைப் பாதுகாக்க "ரத்து செய்" அல்லது "காப்பகப்படுத்து" என்பதைப் பயன்படுத்தலாம்.'
+                          : 'Deleting will NOT silently archive this order. To preserve accounting history, use Cancel Order or Archive Order instead.'}
+                      </p>
+                      {deleteSafety?.canTestCleanup && (
+                        <label className="flex items-start gap-2 pt-1 cursor-pointer font-medium text-amber-950">
+                          <input
+                            type="checkbox"
+                            checked={confirmTestOrderCleanup}
+                            disabled={isActionBusy}
+                            onChange={(e) => setConfirmTestOrderCleanup(e.target.checked)}
+                            className="mt-0.5 rounded border-amber-500"
+                          />
+                          <span>
+                            {isTa
+                              ? 'இது ஒரு சோதனை/வரைவு ஆர்டர் என உறுதிப்படுத்துகிறேன் — இந்த ஆர்டர், இதன் ரசீதுகள் மற்றும் கட்டணங்களை நிரந்தரமாக நீக்குக.'
+                              : 'Confirm permanent test/draft order cleanup: delete this test order along with its linked test items, test invoice(s), and test payment(s).'}
+                          </span>
+                        </label>
+                      )}
+                      <div className="flex gap-2 pt-1">
+                        {deleteTarget.status !== 'Cancelled' && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const target = deleteTarget;
+                              setDeleteTarget(null);
+                              openCancelModal(target);
+                            }}
+                            className="px-2.5 py-1 rounded-lg bg-white border border-amber-300 text-amber-900 font-semibold cursor-pointer"
+                          >
+                            Cancel Order Instead
+                          </button>
+                        )}
+                        {!deleteTarget.isArchived && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const target = deleteTarget;
+                              setDeleteTarget(null);
+                              openArchiveModal(target);
+                            }}
+                            className="px-2.5 py-1 rounded-lg bg-white border border-slate-300 text-slate-800 font-semibold cursor-pointer"
+                          >
+                            Archive Instead
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {modalError && (
+                  <div
+                    role="alert"
+                    className="mb-4 p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-800"
+                  >
+                    {modalError}
+                  </div>
+                )}
+
+                <div className="flex gap-3">
+                  <button
+                    type="button"
+                    disabled={isActionBusy}
+                    onClick={() => {
+                      setDeleteTarget(null);
+                      setDeleteSafety(null);
+                      setModalError('');
+                    }}
+                    className="flex-1 py-2.5 border border-slate-300 rounded-xl text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+                  >
+                    {isTa ? 'ரத்து' : 'Cancel'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={
+                      isActionBusy ||
+                      checkingDeleteSafety ||
+                      !deleteSafety ||
+                      (!deleteSafety.canHardDelete && !confirmTestOrderCleanup)
+                    }
+                    onClick={handleConfirmPermanentDelete}
+                    className="flex-1 py-2.5 bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white rounded-xl text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    {isActionBusy && <Loader2 size={15} className="animate-spin" />}
+                    <span>
+                      {isActionBusy
+                        ? isTa
+                          ? 'நீக்கப்படுகிறது...'
+                          : 'Deleting...'
+                        : isTa
+                        ? 'நிரந்தரமாக நீக்கு'
+                        : 'Delete Order'}
+                    </span>
+                  </button>
+                </div>
+              </>
+            )}
           </div>
         </div>
       )}

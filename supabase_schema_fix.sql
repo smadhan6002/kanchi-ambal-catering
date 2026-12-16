@@ -586,11 +586,15 @@ BEGIN
 END;
 $$;
 
-REVOKE ALL ON FUNCTION public.record_order_payment(UUID, NUMERIC, TEXT, TIMESTAMPTZ, TEXT, TEXT) FROM anon;
-REVOKE ALL ON FUNCTION public.update_order_payment(UUID, NUMERIC, TEXT, TIMESTAMPTZ, TEXT, TEXT) FROM anon;
-REVOKE ALL ON FUNCTION public.delete_order_payment(UUID) FROM anon;
+REVOKE ALL ON FUNCTION public.recalculate_order_payment_summary(UUID) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.recalculate_order_payment_summary(UUID) TO authenticated;
+REVOKE ALL ON FUNCTION public.record_order_payment(UUID, NUMERIC, TEXT, TIMESTAMPTZ, TEXT, TEXT) FROM PUBLIC, anon;
+REVOKE ALL ON FUNCTION public.update_order_payment(UUID, NUMERIC, TEXT, TIMESTAMPTZ, TEXT, TEXT) FROM PUBLIC, anon;
+REVOKE ALL ON FUNCTION public.delete_order_payment(UUID) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.record_order_payment(UUID, NUMERIC, TEXT, TIMESTAMPTZ, TEXT, TEXT) TO authenticated;
 GRANT EXECUTE ON FUNCTION public.update_order_payment(UUID, NUMERIC, TEXT, TIMESTAMPTZ, TEXT, TEXT) TO authenticated;
 GRANT EXECUTE ON FUNCTION public.delete_order_payment(UUID) TO authenticated;
+
+NOTIFY pgrst, 'reload schema';
 
 COMMIT;

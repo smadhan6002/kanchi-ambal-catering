@@ -7,20 +7,24 @@ import {
   Trash2,
   X,
   Phone,
-  Check,
   ShoppingBag,
   ShieldCheck,
   ShieldAlert,
   UserCheck,
   AlertTriangle,
   Loader2,
+  Archive,
+  RotateCcw,
 } from 'lucide-react';
 import {
   customerService,
   formatCustomerDisplayId,
   normalizeMobile,
+  type CustomerDependencies,
 } from '../../services/customerService';
 import { orderService } from '../../services/orderService';
+import { AdminToast, type AdminToastMessage, type AdminToastTone } from './AdminToast';
+import { subscribeAdminDataUpdated } from '../../utils/adminSync';
 import {
   calculateOrderPaymentSummary,
   formatInrCurrency,
@@ -72,8 +76,16 @@ export const AdminCustomers: React.FC = () => {
   const [formErrors, setFormErrors] = useState<Record<string, string>>({});
   const [submitError, setSubmitError] = useState('');
   const [savingCustomer, setSavingCustomer] = useState(false);
-  const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null);
-  const [toast, setToast] = useState('');
+  const [showArchived, setShowArchived] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<Customer | null>(null);
+  const [customerDeps, setCustomerDeps] = useState<CustomerDependencies | null>(null);
+  const [checkingDeps, setCheckingDeps] = useState(false);
+  const [confirmTestCleanup, setConfirmTestCleanup] = useState(false);
+  const [archiveTarget, setArchiveTarget] = useState<{ customer: Customer; mode: 'archive' | 'restore' } | null>(null);
+  const [archiveReason, setArchiveReason] = useState('');
+  const [customerActionBusy, setCustomerActionBusy] = useState(false);
+  const [customerModalError, setCustomerModalError] = useState('');
+  const [toast, setToast] = useState<AdminToastMessage | null>(null);
 
   async function loadCustomers() {
     setCustomers(customerService.getAll());
@@ -92,15 +104,24 @@ export const AdminCustomers: React.FC = () => {
 
   useEffect(() => {
     void loadCustomers();
+    return subscribeAdminDataUpdated(['customers', 'orders', 'invoices', 'leads', 'messages'], () => {
+      void loadCustomers();
+    });
   }, []);
 
-  function showToast(msg: string) {
-    setToast(msg);
-    setTimeout(() => setToast(''), 2500);
+  function showToast(text: string, type: AdminToastTone = 'success') {
+    setToast({ text, type });
+    setTimeout(() => setToast(null), 4000);
   }
+
+  const archivedCount = customers.filter((c) => Boolean(c.isArchived)).length;
+  const activeCount = customers.length - archivedCount;
 
   const filteredCustomers = useMemo(() => {
     let result = customers.filter((c) => {
+      if (showArchived ? !c.isArchived : Boolean(c.isArchived)) {
+        return false;
+      }
       const q = search.trim().toLowerCase();
       if (!q) return true;
       return (
@@ -123,7 +144,7 @@ export const AdminCustomers: React.FC = () => {
     }
 
     return result.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-  }, [search, consentFilter, langFilter, customers]);
+  }, [search, consentFilter, langFilter, showArchived, customers]);
 
   function openAddModal() {
     setEditingCustomer(null);
@@ -247,34 +268,112 @@ export const AdminCustomers: React.FC = () => {
     }
   }
 
-  async function handleDeleteCustomer(id: string) {
+  async function openDeleteCustomerModal(customer: Customer) {
+    setDeleteTarget(customer);
+    setCustomerDeps(null);
+    setCustomerModalError('');
+    setConfirmTestCleanup(false);
+    setCheckingDeps(true);
     try {
-      await customerService.deleteAsync(id);
-      await loadCustomers();
-      setDeleteConfirmId(null);
-      if (selectedCustomer?.id === id) {
-        setSelectedCustomer(null);
-      }
-      showToast(isTa ? 'வாடிக்கையாளர் நீக்கப்பட்டார்' : 'Customer deleted.');
+      const deps = await customerService.inspectCustomerDependencies(customer.id);
+      setCustomerDeps(deps);
     } catch (err: any) {
-      console.error('[AdminCustomers] Delete customer failed:', err);
-      showToast(err?.message || 'Failed to delete customer.');
-      setDeleteConfirmId(null);
+      const msg = err?.message || 'Unable to inspect customer linked records in Supabase.';
+      setCustomerModalError(msg);
+      showToast(msg, 'error');
+    } finally {
+      setCheckingDeps(false);
     }
   }
 
-  const totalCount = customers.length;
-  const consentedCount = customers.filter((c) => c.marketingConsent).length;
+  async function handleConfirmDeleteCustomer() {
+    if (!deleteTarget || !customerDeps || customerActionBusy || checkingDeps) return;
+    if (!customerDeps.canHardDeleteClean && (!customerDeps.canTestCleanupDelete || !confirmTestCleanup)) {
+      const warn = isTa
+        ? 'தொடர்புடைய ஆர்டர்கள் உள்ளதால் நேரடியாக நீக்க முடியாது. வாடிக்கையாளரை காப்பகப்படுத்தவும்.'
+        : 'Cannot delete while linked orders exist. Archive customer to preserve historical records.';
+      setCustomerModalError(warn);
+      showToast(warn, 'warning');
+      return;
+    }
+
+    setCustomerActionBusy(true);
+    setCustomerModalError('');
+    try {
+      const res = await customerService.deleteCustomerSafely(deleteTarget.id, {
+        cleanupTestOrders: confirmTestCleanup,
+      });
+      await loadCustomers();
+      if (selectedCustomer?.id === deleteTarget.id) setSelectedCustomer(null);
+      setDeleteTarget(null);
+      setCustomerDeps(null);
+      setConfirmTestCleanup(false);
+      showToast(
+        isTa
+          ? `வாடிக்கையாளர் ${res.customerName} நிரந்தரமாக நீக்கப்பட்டார்.`
+          : res.cleanedOrdersCount > 0
+          ? `Customer ${res.customerName} and ${res.cleanedOrdersCount} test order(s) deleted cleanly.`
+          : `Customer ${res.customerName} deleted successfully.`,
+        'success'
+      );
+    } catch (err: any) {
+      console.error('[AdminCustomers] Delete customer failed:', err);
+      const msg = err?.message || 'Failed to delete customer.';
+      setCustomerModalError(msg);
+      showToast(
+        msg,
+        msg.includes('CUSTOMER_HAS_') || msg.includes('PROTECTED') ? 'warning' : 'error'
+      );
+    } finally {
+      setCustomerActionBusy(false);
+    }
+  }
+
+  async function handleConfirmArchiveOrRestoreCustomer() {
+    if (!archiveTarget || customerActionBusy) return;
+    setCustomerActionBusy(true);
+    setCustomerModalError('');
+    try {
+      const cust = archiveTarget.customer;
+      if (archiveTarget.mode === 'archive') {
+        const updated = await customerService.archiveCustomerSafely(cust.id, archiveReason);
+        if (selectedCustomer?.id === cust.id) setSelectedCustomer(updated);
+        showToast(
+          isTa
+            ? `${cust.name} காப்பகப்படுத்தப்பட்டார் (முந்தைய ஆர்டர் மற்றும் கட்டண வரலாறு பாதுகாக்கப்பட்டது).`
+            : `Customer ${cust.name} archived. Historical orders & payment records preserved.`,
+          'success'
+        );
+      } else {
+        const updated = await customerService.restoreCustomerSafely(cust.id);
+        if (selectedCustomer?.id === cust.id) setSelectedCustomer(updated);
+        showToast(
+          isTa ? `${cust.name} மீண்டும் செயலில் சேர்க்கப்பட்டார்.` : `Customer ${cust.name} restored cleanly.`,
+          'success'
+        );
+      }
+      await loadCustomers();
+      if (customerService.getAll().filter((c) => Boolean(c.isArchived)).length === 0) {
+        setShowArchived(false);
+      }
+      setArchiveTarget(null);
+      setArchiveReason('');
+    } catch (err: any) {
+      const msg = err?.message || 'Failed to update customer archival status.';
+      setCustomerModalError(msg);
+      showToast(msg, 'error');
+    } finally {
+      setCustomerActionBusy(false);
+    }
+  }
+
+  const totalCount = activeCount;
+  const consentedCount = customers.filter((c) => !c.isArchived && c.marketingConsent).length;
 
   return (
     <div className="p-4 md:p-6 space-y-6">
-      {/* Toast Notification */}
-      {toast && (
-        <div className="fixed top-4 right-4 z-[200] bg-slate-900 text-white px-5 py-3 rounded-xl shadow-xl flex items-center gap-2 text-sm">
-          <Check size={16} className="text-green-400" />
-          <span>{toast}</span>
-        </div>
-      )}
+      {/* Proper semantic Toast Notification (green check ONLY for success, red X for error, amber warning) */}
+      <AdminToast toast={toast} onDismiss={() => setToast(null)} />
 
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
@@ -282,11 +381,28 @@ export const AdminCustomers: React.FC = () => {
           <h2 className="text-xl font-bold text-slate-900">
             {isTa ? 'வாடிக்கையாளர்கள் மேலாண்மை' : 'Customer Management'}
           </h2>
-          <p className="text-sm text-slate-500 mt-0.5">
-            {isTa
-              ? 'வாடிக்கையாளர் விவரங்கள், முந்தைய ஆர்டர்கள் மற்றும் வாழ்த்து விருப்பத்தேர்வுகள்'
-              : 'Save customer profiles, view order histories, and manage promotional consent'}
-          </p>
+          <div className="flex flex-wrap items-center gap-2 mt-0.5">
+            <p className="text-sm text-slate-500">
+              {isTa
+                ? 'வாடிக்கையாளர் விவரங்கள், முந்தைய ஆர்டர்கள் மற்றும் வாழ்த்து விருப்பத்தேர்வுகள்'
+                : 'Save customer profiles, view order histories, and manage promotional consent'}
+            </p>
+            {(archivedCount > 0 || showArchived) && (
+              <button
+                type="button"
+                onClick={() => setShowArchived((prev) => !prev)}
+                className={`text-xs font-semibold px-2.5 py-0.5 rounded-full border cursor-pointer ${
+                  showArchived
+                    ? 'bg-slate-800 text-white border-slate-800'
+                    : 'bg-slate-100 text-slate-600 border-slate-200 hover:bg-slate-200'
+                }`}
+              >
+                {showArchived
+                  ? isTa ? `செயலில் உள்ளவர்களைக் காட்டு (${activeCount})` : `Hide Archived (${archivedCount})`
+                  : isTa ? `காப்பக வாடிக்கையாளர்கள் (${archivedCount})` : `Show Archived (${archivedCount})`}
+              </button>
+            )}
+          </div>
         </div>
 
         <button
@@ -431,7 +547,12 @@ export const AdminCustomers: React.FC = () => {
                           <ShoppingBag size={14} className="text-slate-400" />
                           {metrics.orderCount} order(s)
                         </span>
-                        {metrics.totalSpent > 0 && (
+                        {metrics.cancelledOrderCount > 0 && (
+                          <span className="ml-1.5 inline-flex text-[10px] font-semibold bg-red-50 text-red-700 px-1.5 py-0.5 rounded">
+                            {metrics.cancelledOrderCount} cancelled
+                          </span>
+                        )}
+                        {(metrics.totalSpent > 0 || metrics.totalPaid > 0) && (
                           <span className="block text-[11px] text-slate-500 font-mono">
                             Paid {formatInrCurrency(metrics.totalPaid)} / {formatInrCurrency(metrics.totalSpent)}
                           </span>
@@ -457,18 +578,42 @@ export const AdminCustomers: React.FC = () => {
                         )}
                       </td>
                       <td className="px-5 py-3.5 text-right" onClick={(e) => e.stopPropagation()}>
-                        <div className="flex items-center justify-end gap-1.5">
+                        <div className="flex items-center justify-end gap-1">
                           <button
                             onClick={() => openEditModal(customer)}
                             className="p-1.5 text-slate-500 hover:text-primary hover:bg-blue-50 rounded-lg transition-colors cursor-pointer"
-                            title="Edit Customer"
+                            title={isTa ? 'திருத்து' : 'Edit Customer'}
                           >
                             <Pencil size={15} />
                           </button>
+                          {customer.isArchived ? (
+                            <button
+                              onClick={() => {
+                                setCustomerModalError('');
+                                setArchiveTarget({ customer, mode: 'restore' });
+                              }}
+                              className="p-1.5 text-emerald-700 hover:bg-emerald-50 rounded-lg transition-colors cursor-pointer"
+                              title={isTa ? 'மீட்டெடு' : 'Restore Customer'}
+                            >
+                              <RotateCcw size={15} />
+                            </button>
+                          ) : (
+                            <button
+                              onClick={() => {
+                                setCustomerModalError('');
+                                setArchiveReason('');
+                                setArchiveTarget({ customer, mode: 'archive' });
+                              }}
+                              className="p-1.5 text-slate-500 hover:text-slate-800 hover:bg-slate-100 rounded-lg transition-colors cursor-pointer"
+                              title={isTa ? 'காப்பகப்படுத்து' : 'Archive Customer'}
+                            >
+                              <Archive size={15} />
+                            </button>
+                          )}
                           <button
-                            onClick={() => setDeleteConfirmId(customer.id)}
+                            onClick={() => openDeleteCustomerModal(customer)}
                             className="p-1.5 text-slate-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors cursor-pointer"
-                            title="Delete Customer"
+                            title={isTa ? 'வாடிக்கையாளரை நீக்கு' : 'Delete Customer'}
                           >
                             <Trash2 size={15} />
                           </button>
@@ -604,9 +749,16 @@ export const AdminCustomers: React.FC = () => {
                             className="bg-white p-3 rounded-xl border border-slate-200 flex items-center justify-between hover:border-primary/40 transition-colors"
                           >
                             <div>
-                              <span className="font-mono text-xs font-bold text-primary">
-                                {ord.orderNumber || ord.id}
-                              </span>
+                              <div className="flex items-center gap-1.5">
+                                <span className="font-mono text-xs font-bold text-primary">
+                                  {ord.orderNumber || ord.id}
+                                </span>
+                                {ord.status === 'Cancelled' && (
+                                  <span className="inline-flex px-1.5 py-0.2 rounded-full text-[10px] font-semibold bg-red-100 text-red-800">
+                                    {ord.isArchived ? 'Cancelled / Archived' : 'Cancelled'}
+                                  </span>
+                                )}
+                              </div>
                               <p className="text-xs text-slate-500">
                                 Date: {ord.orderDate} • {ord.items.length} items • Source: {ord.orderSource || 'Website'}
                               </p>
@@ -833,29 +985,227 @@ export const AdminCustomers: React.FC = () => {
         </div>
       )}
 
-      {/* Delete Confirmation Modal */}
-      {deleteConfirmId && (
-        <div className="fixed inset-0 z-[140] flex items-center justify-center p-4">
-          <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm" onClick={() => setDeleteConfirmId(null)} />
-          <div className="relative bg-white rounded-2xl shadow-2xl w-full max-w-sm p-6 z-10">
-            <h3 className="font-semibold text-slate-900 mb-2">Delete Customer Record</h3>
-            <p className="text-sm text-slate-600 mb-5">
-              Are you sure you want to delete this customer record? Existing order records will remain safe and intact.
-            </p>
-            <div className="flex gap-3">
+      {/* Dependency-Aware Delete Customer Modal */}
+      {deleteTarget && (
+        <div className="fixed inset-0 z-[140] flex items-center justify-center p-4" role="dialog" aria-modal="true">
+          <div
+            className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm"
+            onClick={() => {
+              if (!customerActionBusy) {
+                setDeleteTarget(null);
+                setCustomerDeps(null);
+                setCustomerModalError('');
+              }
+            }}
+          />
+          <div className="relative bg-white rounded-2xl shadow-2xl w-full max-w-md p-6 z-10 space-y-4">
+            <div className="flex items-start gap-3">
+              <div
+                className={`p-2.5 rounded-xl shrink-0 ${
+                  customerDeps && !customerDeps.canHardDeleteClean
+                    ? 'bg-amber-100 text-amber-700'
+                    : 'bg-red-100 text-red-600'
+                }`}
+              >
+                <AlertTriangle size={20} />
+              </div>
+              <div>
+                <h3 className="font-bold text-slate-900 text-base">
+                  {isTa ? 'வாடிக்கையாளர் பதிவை நீக்கவா?' : 'Delete Customer Record'}
+                </h3>
+                <p className="text-xs font-mono font-semibold text-primary mt-0.5">
+                  {formatCustomerDisplayId(deleteTarget)} · {deleteTarget.name}
+                </p>
+              </div>
+            </div>
+
+            {checkingDeps ? (
+              <div className="py-5 flex items-center justify-center gap-2 text-sm text-slate-600">
+                <Loader2 size={18} className="animate-spin text-primary" />
+                <span>
+                  {isTa
+                    ? 'தொடர்புடைய ஆர்டர்கள், கட்டணங்கள் & ரசீதுகள் சரிபார்க்கப்படுகின்றன...'
+                    : 'Inspecting linked orders, payments, invoices & leads...'}
+                </span>
+              </div>
+            ) : customerDeps ? (
+              <div className="space-y-3 text-sm">
+                <div className="grid grid-cols-4 gap-2 bg-slate-50 border border-slate-200 rounded-xl p-2.5 text-center text-xs">
+                  <div>
+                    <span className="block text-[10px] text-slate-500">Active Ord</span>
+                    <strong className="text-slate-900">{customerDeps.activeOrdersCount}</strong>
+                  </div>
+                  <div>
+                    <span className="block text-[10px] text-slate-500">Cancelled</span>
+                    <strong className="text-slate-900">{customerDeps.cancelledOrdersCount}</strong>
+                  </div>
+                  <div>
+                    <span className="block text-[10px] text-slate-500">Payments</span>
+                    <strong className={customerDeps.paymentsCount > 0 ? 'text-amber-700' : 'text-slate-900'}>
+                      {customerDeps.paymentsCount}
+                    </strong>
+                  </div>
+                  <div>
+                    <span className="block text-[10px] text-slate-500">Invoices</span>
+                    <strong className={customerDeps.activeInvoicesCount > 0 ? 'text-amber-700' : 'text-slate-900'}>
+                      {customerDeps.totalInvoicesCount}
+                    </strong>
+                  </div>
+                </div>
+
+                {(customerDeps.leadsCount > 0 || customerDeps.messagesCount > 0 || customerDeps.archivedOrdersCount > 0) && (
+                  <p className="text-[11px] text-slate-500">
+                    Also associated: {customerDeps.archivedOrdersCount} archived order(s) · {customerDeps.leadsCount}{' '}
+                    lead(s) · {customerDeps.messagesCount} message(s)
+                  </p>
+                )}
+
+                {customerDeps.canHardDeleteClean ? (
+                  <p className="text-xs text-red-700 bg-red-50 border border-red-100 rounded-xl p-3">
+                    {isTa
+                      ? 'இந்த வாடிக்கையாளரிடம் ஆர்டர்கள் அல்லது நிதிப் பதிவுகள் இல்லை. நிரந்தரமாக நீக்கலாம்.'
+                      : 'This customer has 0 linked orders, 0 payments, and 0 invoices and can be permanently deleted cleanly.'}
+                  </p>
+                ) : customerDeps.canTestCleanupDelete ? (
+                  <div className="bg-amber-50 border border-amber-200 rounded-xl p-3 text-xs text-amber-900 space-y-2">
+                    <p className="font-semibold">
+                      {isTa
+                        ? `இந்த வாடிக்கையாளரிடம் ${customerDeps.totalOrdersCount} சோதனை/ரத்து செய்யப்பட்ட ஆர்டர்(கள்) உள்ளன.`
+                        : `Linked order dependency detected (${customerDeps.totalOrdersCount} unpaid/cancelled order(s)). Direct deletion would violate database foreign keys unless cleaned up atomically.`}
+                    </p>
+                    <label className="flex items-start gap-2 cursor-pointer font-medium">
+                      <input
+                        type="checkbox"
+                        checked={confirmTestCleanup}
+                        disabled={customerActionBusy}
+                        onChange={(e) => setConfirmTestCleanup(e.target.checked)}
+                        className="mt-0.5 rounded border-amber-500"
+                      />
+                      <span>
+                        {isTa
+                          ? `தொடர்புடைய ${customerDeps.totalOrdersCount} சோதனை ஆர்டர்(கள்), உணவுப் பட்டியல் & வரைவு ரசீதுகளையும் சேர்த்து வாடிக்கையாளரை நிரந்தரமாக நீக்குக.`
+                          : `Confirm transactional test cleanup: permanently delete the ${customerDeps.totalOrdersCount} linked test order(s) (${customerDeps.orderItemsCount} items, ${customerDeps.draftOrVoidInvoicesCount} draft/void invoice(s)) and remove this customer profile.`}
+                      </span>
+                    </label>
+                  </div>
+                ) : (
+                  <div className="bg-amber-50 border border-amber-200 rounded-xl p-3 text-xs text-amber-900 space-y-1.5">
+                    <p className="font-semibold">
+                      {isTa
+                        ? 'எச்சரிக்கை: கட்டணங்கள் அல்லது ரசீதுகளுடன் கூடிய ஆர்டர்கள் உள்ளன.'
+                        : `Warning: Customer has historical financial records (${customerDeps.totalOrdersCount} order(s), ${customerDeps.paymentsCount} payment(s) totaling ${formatInrCurrency(customerDeps.paidAmount)}, ${customerDeps.activeInvoicesCount} active invoice(s)).`}
+                    </p>
+                    <p>
+                      {isTa
+                        ? 'நிதிப் பதிவுகளைப் பாதுகாக்க வாடிக்கையாளரை நீக்காமல் "காப்பகப்படுத்து (Archive Customer)" என்பதைப் பயன்படுத்தவும்.'
+                        : 'Genuine financial history must be preserved. Archive Customer instead to hide them from active lists while keeping all orders, payments, and invoices intact.'}
+                    </p>
+                  </div>
+                )}
+              </div>
+            ) : null}
+
+            {customerModalError && (
+              <div role="alert" className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-800">
+                {customerModalError}
+              </div>
+            )}
+
+            <div className="flex flex-wrap gap-2">
               <button
                 type="button"
-                onClick={() => setDeleteConfirmId(null)}
-                className="flex-1 py-2.5 border border-slate-300 rounded-xl text-sm text-slate-700 hover:bg-slate-50"
+                disabled={customerActionBusy}
+                onClick={() => {
+                  setDeleteTarget(null);
+                  setCustomerDeps(null);
+                  setCustomerModalError('');
+                }}
+                className="flex-1 py-2.5 border border-slate-300 rounded-xl text-sm text-slate-700 hover:bg-slate-50 cursor-pointer"
               >
+                {isTa ? 'ரத்து' : 'Cancel'}
+              </button>
+              {customerDeps && !customerDeps.canHardDeleteClean && !deleteTarget.isArchived && (
+                <button
+                  type="button"
+                  disabled={customerActionBusy}
+                  onClick={() => {
+                    const cust = deleteTarget;
+                    setDeleteTarget(null);
+                    setCustomerDeps(null);
+                    setCustomerModalError('');
+                    setArchiveReason('Preserving historical order & invoice records');
+                    setArchiveTarget({ customer: cust, mode: 'archive' });
+                  }}
+                  className="flex-1 py-2.5 bg-slate-800 hover:bg-slate-900 text-white rounded-xl text-sm font-semibold cursor-pointer"
+                >
+                  {isTa ? 'காப்பகப்படுத்து' : 'Archive Customer'}
+                </button>
+              )}
+              {(customerDeps?.canHardDeleteClean || customerDeps?.canTestCleanupDelete) && (
+                <button
+                  type="button"
+                  disabled={
+                    customerActionBusy ||
+                    checkingDeps ||
+                    (!customerDeps.canHardDeleteClean && !confirmTestCleanup)
+                  }
+                  onClick={handleConfirmDeleteCustomer}
+                  className="flex-1 py-2.5 bg-red-600 hover:bg-red-700 disabled:opacity-50 text-white rounded-xl text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  {customerActionBusy && <Loader2 size={14} className="animate-spin" />}
+                  {customerActionBusy ? (isTa ? 'நீக்கப்படுகிறது...' : 'Deleting...') : (isTa ? 'நிரந்தரமாக நீக்கு' : 'Delete Customer')}
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Archive / Restore Customer Modal */}
+      {archiveTarget && (
+        <div className="fixed inset-0 z-[145] flex items-center justify-center p-4" role="dialog" aria-modal="true">
+          <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm" onClick={() => !customerActionBusy && setArchiveTarget(null)} />
+          <div className="relative bg-white rounded-2xl shadow-2xl w-full max-w-md p-6 z-10 space-y-4">
+            <h3 className="font-bold text-slate-900 text-base">
+              {archiveTarget.mode === 'archive'
+                ? isTa ? 'வாடிக்கையாளரை காப்பகப்படுத்து' : 'Archive Customer Profile'
+                : isTa ? 'வாடிக்கையாளரை மீட்டெடு' : 'Restore Customer Profile'}
+            </h3>
+            <p className="text-xs font-mono font-semibold text-primary">
+              {formatCustomerDisplayId(archiveTarget.customer)} · {archiveTarget.customer.name}
+            </p>
+            <p className="text-sm text-slate-600">
+              {archiveTarget.mode === 'archive'
+                ? 'Archiving hides this customer from the active list while keeping all linked orders, payments, invoices, leads, and messages safely preserved.'
+                : 'Restores this customer profile back to the active customers list.'}
+            </p>
+            {archiveTarget.mode === 'archive' && (
+              <input
+                type="text"
+                value={archiveReason}
+                disabled={customerActionBusy}
+                onChange={(e) => setArchiveReason(e.target.value)}
+                placeholder="Reason (optional)"
+                className="w-full px-3 py-2 border border-slate-300 rounded-xl text-xs"
+              />
+            )}
+            {customerModalError && (
+              <div role="alert" className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-800">
+                {customerModalError}
+              </div>
+            )}
+            <div className="flex gap-3">
+              <button type="button" disabled={customerActionBusy} onClick={() => setArchiveTarget(null)} className="flex-1 py-2.5 border border-slate-300 rounded-xl text-sm text-slate-700">
                 Cancel
               </button>
               <button
                 type="button"
-                onClick={() => handleDeleteCustomer(deleteConfirmId)}
-                className="flex-1 py-2.5 bg-red-600 hover:bg-red-700 text-white rounded-xl text-sm font-medium"
+                disabled={customerActionBusy}
+                onClick={handleConfirmArchiveOrRestoreCustomer}
+                className="flex-1 py-2.5 bg-slate-800 hover:bg-slate-900 text-white rounded-xl text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer"
               >
-                Delete
+                {customerActionBusy && <Loader2 size={14} className="animate-spin" />}
+                {archiveTarget.mode === 'archive' ? 'Archive Customer' : 'Restore Customer'}
               </button>
             </div>
           </div>

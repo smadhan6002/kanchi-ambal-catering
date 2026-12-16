@@ -22,6 +22,7 @@ import { leadService } from '../../services/leadService';
 import { useLanguage } from '../../context/LanguageContext';
 import { getBusinessName } from '../../config/site';
 import { AdminAddOrderModal } from './AdminAddOrderModal';
+import { subscribeAdminDataUpdated } from '../../utils/adminSync';
 import type { CustomerLead, LeadStatus, LeadEventType } from '../../types/lead';
 import type { Order } from '../../types/admin';
 
@@ -131,6 +132,7 @@ export const AdminLeads: React.FC<AdminLeadsProps> = ({ onNavigateToOrders }) =>
 
   useEffect(() => {
     refreshLeads();
+    return subscribeAdminDataUpdated(['leads', 'orders', 'customers'], refreshLeads);
   }, [refreshLeads]);
 
   // Follow-up categorization

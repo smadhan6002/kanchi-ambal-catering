@@ -8,7 +8,6 @@ import {
   Info,
   Users,
   Eye,
-  Check,
   ShieldCheck,
   HelpCircle,
 } from 'lucide-react';
@@ -20,6 +19,8 @@ import {
   type MessageTemplate,
 } from '../../services/campaignService';
 import { useLanguage } from '../../context/LanguageContext';
+import { AdminToast, type AdminToastMessage } from './AdminToast';
+import { subscribeAdminDataUpdated } from '../../utils/adminSync';
 import type { CampaignType } from '../../types/admin';
 
 export const AdminCampaigns: React.FC = () => {
@@ -48,23 +49,28 @@ export const AdminCampaigns: React.FC = () => {
   // Testing & Execution State
   const [testNumber, setTestNumber] = useState('');
   const [showConfirmModal, setShowConfirmModal] = useState(false);
-  const [toast, setToast] = useState('');
+  const [toast, setToast] = useState<AdminToastMessage | null>(null);
 
   const [allCustomers, setAllCustomers] = useState(() => customerService.getAll());
 
   useEffect(() => {
-    customerService
-      .syncFromSupabase()
-      .then((synced) => {
-        if (Array.isArray(synced)) setAllCustomers(synced);
-      })
-      .catch(() => {});
+    const syncCustomers = () => {
+      setAllCustomers(customerService.getAll());
+      customerService
+        .syncFromSupabase()
+        .then((synced) => {
+          if (Array.isArray(synced)) setAllCustomers(synced);
+        })
+        .catch(() => {});
+    };
+    syncCustomers();
+    return subscribeAdminDataUpdated(['messages', 'customers'], syncCustomers);
   }, []);
 
   // Filter eligible recipients based on marketingConsent
   const eligibleRecipients = useMemo(() => {
-    // CRITICAL REQUIREMENT: Strictly require marketingConsent
-    const consented = allCustomers.filter((c) => c.marketingConsent === true);
+    // CRITICAL REQUIREMENT: Strictly require marketingConsent & active customer profile
+    const consented = allCustomers.filter((c) => !c.isArchived && c.marketingConsent === true);
     const currentMonth = new Date().getMonth() + 1; // 1-12
 
     if (recipientFilter === 'birthdays_this_month') {
@@ -110,9 +116,9 @@ export const AdminCampaigns: React.FC = () => {
     }
   }
 
-  function showToast(msg: string) {
-    setToast(msg);
-    setTimeout(() => setToast(''), 3000);
+  function showToast(text: string, type: 'success' | 'error' | 'warning' = 'success') {
+    setToast({ text, type });
+    setTimeout(() => setToast(null), 3500);
   }
 
   // Live preview customer
@@ -181,12 +187,7 @@ export const AdminCampaigns: React.FC = () => {
   return (
     <div className="p-4 md:p-6 space-y-6">
       {/* Toast */}
-      {toast && (
-        <div className="fixed top-4 right-4 z-[200] bg-slate-900 text-white px-5 py-3 rounded-xl shadow-xl flex items-center gap-2 text-sm">
-          <Check size={16} className="text-green-400" />
-          <span>{toast}</span>
-        </div>
-      )}
+      <AdminToast toast={toast} onDismiss={() => setToast(null)} />
 
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">

@@ -154,9 +154,16 @@ export interface Order {
   kitchenSheetStatus?: KitchenPrepStatus;
   notes: string;            // Special instructions
   adminNotes?: string;      // Internal admin notes
+  isArchived?: boolean;     // True when archived from active operational list
+  cancelledAt?: string;     // ISO datetime when cancelled
+  cancellationReason?: string;
+  isTestOrder?: boolean;    // Optional marker for test/draft orders
+  recordedAdvanceFallback?: number; // Preserves DB advance_amount when payments row was lost pre-fix
   updatedAt?: string;
   invoiceGenerated: boolean;
 }
+
+export type InvoiceStatus = 'Active' | 'Cancelled' | 'Archived' | 'Voided' | 'Draft';
 
 export interface Invoice {
   id: string;           // INV-0001 or INV-0001-R2
@@ -165,6 +172,12 @@ export interface Invoice {
   orderNumber?: string;
   generatedAt: string;
   revisionNumber?: number;
+  status?: InvoiceStatus;
+  isArchived?: boolean;
+  isTestInvoice?: boolean;
+  archivedAt?: string;
+  voidedAt?: string;
+  voidReason?: string;
   totalAmount?: number;
   paidAmount?: number;
   balanceAmount?: number;
@@ -200,6 +213,9 @@ export interface Customer {
   preferredLanguage?: 'en' | 'ta';
   notes?: string;
   marketingConsent: boolean;
+  isArchived?: boolean;
+  archivedAt?: string;
+  archiveReason?: string;
   createdAt: string;
   updatedAt?: string;
 }

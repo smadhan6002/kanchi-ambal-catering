@@ -13,6 +13,7 @@ import { kitchenSheetService } from '../../services/kitchenSheetService';
 import { generateKitchenSheetPDF } from '../../utils/generateKitchenSheetPDF';
 import { KitchenOrderSheetModal } from './KitchenOrderSheetModal';
 import { useLanguage } from '../../context/LanguageContext';
+import { subscribeAdminDataUpdated } from '../../utils/adminSync';
 import type { Order, KitchenPrepStatus } from '../../types/admin';
 
 function formatDate(isoDate: string): string {
@@ -72,17 +73,21 @@ export const AdminKitchenSheet: React.FC<AdminKitchenSheetProps> = ({ initialOrd
 
   useEffect(() => {
     loadData();
+    return subscribeAdminDataUpdated(['kitchen', 'orders'], loadData);
   }, [initialOrderId]);
 
+  // Active kitchen queue excludes cancelled / archived orders
+  const activeKitchenOrders = orders.filter((o) => o.status !== 'Cancelled' && !o.isArchived);
+
   // Status stats
-  const totalSheets = orders.length;
-  const notPreparedCount = orders.filter((o) => (kitchenSheetService.getByOrderId(o.id)?.status || o.kitchenSheetStatus || 'Not Prepared') === 'Not Prepared').length;
-  const inPrepCount = orders.filter((o) => (kitchenSheetService.getByOrderId(o.id)?.status || o.kitchenSheetStatus) === 'In Preparation').length;
-  const readyCount = orders.filter((o) => (kitchenSheetService.getByOrderId(o.id)?.status || o.kitchenSheetStatus) === 'Ready').length;
-  const completedCount = orders.filter((o) => (kitchenSheetService.getByOrderId(o.id)?.status || o.kitchenSheetStatus) === 'Completed').length;
+  const totalSheets = activeKitchenOrders.length;
+  const notPreparedCount = activeKitchenOrders.filter((o) => (kitchenSheetService.getByOrderId(o.id)?.status || o.kitchenSheetStatus || 'Not Prepared') === 'Not Prepared').length;
+  const inPrepCount = activeKitchenOrders.filter((o) => (kitchenSheetService.getByOrderId(o.id)?.status || o.kitchenSheetStatus) === 'In Preparation').length;
+  const readyCount = activeKitchenOrders.filter((o) => (kitchenSheetService.getByOrderId(o.id)?.status || o.kitchenSheetStatus) === 'Ready').length;
+  const completedCount = activeKitchenOrders.filter((o) => (kitchenSheetService.getByOrderId(o.id)?.status || o.kitchenSheetStatus) === 'Completed').length;
 
   // Filter orders
-  const filtered = orders.filter((order) => {
+  const filtered = activeKitchenOrders.filter((order) => {
     const savedSheet = kitchenSheetService.getByOrderId(order.id);
     const sheetStatus = savedSheet?.status || order.kitchenSheetStatus || 'Not Prepared';
 

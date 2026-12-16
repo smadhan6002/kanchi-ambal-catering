@@ -148,12 +148,13 @@ WITH CHECK (public.is_admin());
 -- SECTION 6: CUSTOMERS, ORDERS, ORDER ITEMS & MESSAGES
 -- ------------------------------------------------------------------------------
 -- 1. Customers: NO public SELECT/UPDATE/DELETE (prevents customer PII scraping & tampering)
+-- Uses verified `public.customers.phone` column (live schema uses `phone`, NOT `mobile`)
 CREATE POLICY "customers_public_insert"
 ON public.customers FOR INSERT
 TO public
 WITH CHECK (
   LENGTH(TRIM(COALESCE(name, ''))) >= 2
-  AND LENGTH(REGEXP_REPLACE(COALESCE(mobile, ''), '\D', '', 'g')) >= 10
+  AND LENGTH(REGEXP_REPLACE(COALESCE(phone, ''), '\D', '', 'g')) >= 10
 );
 
 CREATE POLICY "customers_admin_all"
@@ -259,7 +260,7 @@ DECLARE
   v_guest_count INTEGER;
   v_notes TEXT;
   v_items JSONB;
-  v_customer_id TEXT;
+  v_customer_id UUID;
   v_order_id UUID;
   v_order_number TEXT;
   v_item JSONB;
@@ -274,7 +275,6 @@ DECLARE
   v_first_qty NUMERIC;
   v_first_unit TEXT;
   v_recent_order_count INTEGER;
-  v_next_counter INTEGER;
 BEGIN
   v_customer_name := TRIM(COALESCE(payload->>'customer_name', payload->>'customerName', ''));
   v_mobile := REGEXP_REPLACE(COALESCE(payload->>'mobile', payload->>'phone', ''), '\D', '', 'g');
@@ -329,22 +329,17 @@ BEGIN
     RAISE EXCEPTION 'Duplicate order detected. Please wait a moment before re-submitting.';
   END IF;
 
-  -- Safe server-side customer link/insert
-  SELECT id::TEXT INTO v_customer_id
+  -- Safe server-side customer link/insert using verified UUID PK and `phone`/`alternate_phone` columns
+  SELECT id INTO v_customer_id
   FROM public.customers
-  WHERE mobile = v_mobile
+  WHERE REGEXP_REPLACE(COALESCE(phone, ''), '\D', '', 'g') LIKE '%' || v_mobile
   LIMIT 1;
 
   IF v_customer_id IS NULL THEN
-    SELECT COALESCE(MAX(NULLIF(REGEXP_REPLACE(id::TEXT, '\D', '', 'g'), '')::INTEGER), 0) + 1
-    INTO v_next_counter
-    FROM public.customers
-    WHERE id::TEXT LIKE 'CUST-%';
-
-    v_customer_id := 'CUST-' || LPAD(COALESCE(v_next_counter, 1)::TEXT, 4, '0');
+    v_customer_id := gen_random_uuid();
     BEGIN
-      INSERT INTO public.customers (id, name, mobile, alternative_mobile, preferred_language, created_at, updated_at)
-      VALUES (v_customer_id, v_customer_name, v_mobile, NULLIF(v_alternative_mobile, ''), 'ta', NOW(), NOW());
+      INSERT INTO public.customers (id, name, phone, alternate_phone, created_at)
+      VALUES (v_customer_id, v_customer_name, v_mobile, NULLIF(v_alternative_mobile, ''), NOW());
     EXCEPTION WHEN OTHERS THEN
       v_customer_id := NULL;
     END;
@@ -621,5 +616,7 @@ ON storage.objects FOR ALL
 TO authenticated
 USING (bucket_id = 'documents' AND public.is_admin())
 WITH CHECK (bucket_id = 'documents' AND public.is_admin());
+
+NOTIFY pgrst, 'reload schema';
 
 COMMIT;

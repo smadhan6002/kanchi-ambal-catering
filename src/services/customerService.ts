@@ -16,13 +16,17 @@
  */
 import type { Customer, Order } from '../types/admin';
 import { orderService } from './orderService';
-import { calculateOrderPaymentSummary } from '../utils/paymentCalculations';
+import { calculateOrderPaymentSummary, roundCurrency } from '../utils/paymentCalculations';
 import { supabase, isSupabaseConfigured, hasAuthenticatedSession } from '../lib/supabase';
+import { fetchVerifiedSiteSetting, upsertVerifiedSiteSetting } from './settingsService';
+import { emitAdminDataUpdated } from '../utils/adminSync';
 
 const CUSTOMERS_KEY = 'annapoorna_customers';
 const CUSTOMER_COUNTER_KEY = 'annapoorna_customer_counter';
 const CUSTOMER_EXT_META_KEY = 'kanchi_customer_ext_v1';
+const SITE_SETTING_CUSTOMER_ARCHIVES_KEY = 'kanchi_customer_archives';
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const unavailableCustomerRpcs = new Set<string>();
 
 // Cached per-session schema capability so unmigrated DBs don't emit repeated 400s
 let customersExtendedColumnsSupported: boolean | null = null;
@@ -78,6 +82,9 @@ type CustomerExtMeta = Pick<
   | 'preferredLanguage'
   | 'marketingConsent'
   | 'notes'
+  | 'isArchived'
+  | 'archivedAt'
+  | 'archiveReason'
 >;
 
 function getExtMetaMap(): Record<string, CustomerExtMeta> {
@@ -103,6 +110,9 @@ function saveExtMetaEntry(customer: Customer): void {
       preferredLanguage: customer.preferredLanguage,
       marketingConsent: customer.marketingConsent,
       notes: customer.notes,
+      isArchived: customer.isArchived,
+      archivedAt: customer.archivedAt,
+      archiveReason: customer.archiveReason,
     };
     localStorage.setItem(CUSTOMER_EXT_META_KEY, JSON.stringify(map));
   } catch {
@@ -180,15 +190,42 @@ interface SupabaseCustomerRow {
   preferred_language?: string | null;
   marketing_consent?: boolean | null;
   notes?: string | null;
+  is_archived?: boolean | null;
+  archived_at?: string | null;
+  archive_reason?: string | null;
   created_at?: string;
   updated_at?: string;
 }
 
-function mapRowToCustomer(row: SupabaseCustomerRow, extMap: Record<string, CustomerExtMeta> = getExtMetaMap()): Customer {
+type CustomerArchiveMap = Record<string, { isArchived: boolean; archivedAt?: string; archiveReason?: string }>;
+
+function isMissingCustomerRpcError(err: { code?: string; message?: string; status?: number } | null): boolean {
+  if (!err) return false;
+  const msg = String(err.message || '').toLowerCase();
+  return (
+    err.code === 'PGRST202' ||
+    err.status === 404 ||
+    msg.includes('could not find the function') ||
+    (msg.includes('function') && msg.includes('does not exist'))
+  );
+}
+
+function mapRowToCustomer(
+  row: SupabaseCustomerRow,
+  extMap: Record<string, CustomerExtMeta> = getExtMetaMap(),
+  archiveMap: CustomerArchiveMap = {}
+): Customer {
   const id = String(row.id);
   const ext = extMap[id];
+  const arch = archiveMap[id];
   const rawPhone = row.phone || row.mobile || '';
   const rawAltPhone = row.alternate_phone || row.alternative_mobile || '';
+  const isArchived =
+    row.is_archived !== null && row.is_archived !== undefined
+      ? Boolean(row.is_archived)
+      : arch
+      ? Boolean(arch.isArchived)
+      : Boolean(ext?.isArchived);
 
   return {
     id,
@@ -210,6 +247,9 @@ function mapRowToCustomer(row: SupabaseCustomerRow, extMap: Record<string, Custo
         ? Boolean(row.marketing_consent)
         : Boolean(ext?.marketingConsent),
     notes: row.notes || ext?.notes || undefined,
+    isArchived: isArchived || undefined,
+    archivedAt: row.archived_at || arch?.archivedAt || ext?.archivedAt || undefined,
+    archiveReason: row.archive_reason || arch?.archiveReason || ext?.archiveReason || undefined,
     createdAt: row.created_at || new Date().toISOString(),
     updatedAt: row.updated_at || row.created_at || new Date().toISOString(),
   };
@@ -368,8 +408,32 @@ async function fetchAllCustomersFromSupabase(): Promise<{ rows: Customer[]; fetc
   }
 
   const extMap = getExtMetaMap();
-  const mapped = dbRows.map((r) => mapRowToCustomer(r, extMap));
+  const remoteArchiveMap =
+    (await fetchVerifiedSiteSetting<CustomerArchiveMap>(SITE_SETTING_CUSTOMER_ARCHIVES_KEY).catch(() => null)) || {};
+  const mapped = dbRows.map((r) => mapRowToCustomer(r, extMap, remoteArchiveMap));
   return { rows: mapped, fetched: true };
+}
+
+export interface CustomerDependencies {
+  customerId: string;
+  customerCode: string;
+  customerName: string;
+  mobile: string;
+  isArchived: boolean;
+  activeOrdersCount: number;
+  cancelledOrdersCount: number;
+  archivedOrdersCount: number;
+  totalOrdersCount: number;
+  orderItemsCount: number;
+  paymentsCount: number;
+  paidAmount: number;
+  activeInvoicesCount: number;
+  draftOrVoidInvoicesCount: number;
+  totalInvoicesCount: number;
+  messagesCount: number;
+  leadsCount: number;
+  canHardDeleteClean: boolean;
+  canTestCleanupDelete: boolean;
 }
 
 function saveCustomersToLocalCache(customers: Customer[]): void {
@@ -662,16 +726,437 @@ export const customerService = {
     return updated;
   },
 
-  async deleteAsync(id: string): Promise<void> {
-    if (isSupabaseConfigured && isValidUuid(id)) {
-      const { error } = await supabase.from('customers').delete().eq('id', id);
-      if (error) {
-        console.error('[customerService] Supabase customer delete failed:', error);
-        throw new Error(`Failed to delete customer from Supabase: ${error.message}`);
+  async inspectCustomerDependencies(id: string): Promise<CustomerDependencies> {
+    const localCust = this.getById(id);
+
+    if (!isSupabaseConfigured || !isValidUuid(id)) {
+      const custOrders = this.getCustomerOrders(id);
+      const activeOrdersCount = custOrders.filter((o) => o.status !== 'Cancelled' && !o.isArchived).length;
+      const cancelledOrdersCount = custOrders.filter((o) => o.status === 'Cancelled').length;
+      const archivedOrdersCount = custOrders.filter((o) => Boolean(o.isArchived)).length;
+      const orderItemsCount = custOrders.reduce((s, o) => s + (o.items?.length || 0), 0);
+      let paymentsCount = 0;
+      let paidAmount = 0;
+      custOrders.forEach((o) => {
+        const summary = calculateOrderPaymentSummary(o.totalAmount, o.payments);
+        paymentsCount += summary.payments.length;
+        paidAmount += summary.totalPaid;
+      });
+      const activeInvoicesCount = custOrders.filter((o) => o.invoiceGenerated).length;
+      return {
+        customerId: id,
+        customerCode: localCust ? formatCustomerDisplayId(localCust) : formatCustomerDisplayId(id),
+        customerName: localCust?.name || 'Customer',
+        mobile: localCust?.mobile || '',
+        isArchived: Boolean(localCust?.isArchived),
+        activeOrdersCount,
+        cancelledOrdersCount,
+        archivedOrdersCount,
+        totalOrdersCount: custOrders.length,
+        orderItemsCount,
+        paymentsCount,
+        paidAmount: roundCurrency(paidAmount),
+        activeInvoicesCount,
+        draftOrVoidInvoicesCount: 0,
+        totalInvoicesCount: activeInvoicesCount,
+        messagesCount: 0,
+        leadsCount: 0,
+        canHardDeleteClean: custOrders.length === 0,
+        canTestCleanupDelete:
+          custOrders.length > 0 &&
+          paymentsCount === 0 &&
+          activeInvoicesCount === 0 &&
+          !custOrders.some((o) => o.status === 'Completed' && !o.isTestOrder),
+      };
+    }
+
+    if (!(await hasAuthenticatedSession())) {
+      throw new Error('Admin authentication required to inspect or delete customer records.');
+    }
+
+    if (!unavailableCustomerRpcs.has('inspect_customer_dependencies')) {
+      const { data: rpcData, error: rpcErr } = await supabase.rpc('inspect_customer_dependencies', {
+        p_customer_id: id,
+      });
+      if (!rpcErr && rpcData && typeof rpcData === 'object') {
+        const d = rpcData as Record<string, any>;
+        return {
+          customerId: String(d.customer_id || id),
+          customerCode: localCust ? formatCustomerDisplayId(localCust) : formatCustomerDisplayId(id),
+          customerName: String(d.customer_name || localCust?.name || 'Customer'),
+          mobile: String(d.mobile || localCust?.mobile || ''),
+          isArchived: Boolean(d.is_archived),
+          activeOrdersCount: Number(d.active_orders_count || 0),
+          cancelledOrdersCount: Number(d.cancelled_orders_count || 0),
+          archivedOrdersCount: Number(d.archived_orders_count || 0),
+          totalOrdersCount: Number(d.total_orders_count || 0),
+          orderItemsCount: Number(d.order_items_count || 0),
+          paymentsCount: Number(d.payments_count || 0),
+          paidAmount: roundCurrency(Number(d.paid_amount || 0)),
+          activeInvoicesCount: Number(d.active_invoices_count || 0),
+          draftOrVoidInvoicesCount: Number(d.draft_or_void_invoices_count || 0),
+          totalInvoicesCount: Number(d.total_invoices_count || 0),
+          messagesCount: Number(d.messages_count || 0),
+          leadsCount: Number(d.leads_count || 0),
+          canHardDeleteClean: Boolean(d.can_hard_delete_clean),
+          canTestCleanupDelete: Boolean(d.can_test_cleanup_delete),
+        };
+      }
+      if (rpcErr && isMissingCustomerRpcError(rpcErr)) {
+        unavailableCustomerRpcs.add('inspect_customer_dependencies');
+      } else if (rpcErr) {
+        throw new Error(`Failed to inspect customer records: ${rpcErr.message}`);
       }
     }
+
+    const { data: custRow, error: custErr } = await supabase
+      .from('customers')
+      .select('*')
+      .eq('id', id)
+      .maybeSingle();
+
+    if (custErr) {
+      throw new Error(`Failed to verify customer in Supabase: ${custErr.message}`);
+    }
+    if (!custRow) {
+      throw new Error('Customer record no longer exists in Supabase.');
+    }
+
+    const normPhone = normalizeMobile((custRow as any).phone || localCust?.mobile || '');
+    const { data: orderRows, error: ordErr } = await supabase
+      .from('orders')
+      .select('id, order_number, order_status, advance_amount, notes, total_amount')
+      .eq('customer_id', id);
+
+    if (ordErr) {
+      throw new Error(`Failed to inspect linked orders: ${ordErr.message}`);
+    }
+
+    const ordersList = Array.isArray(orderRows) ? orderRows : [];
+    const orderIds = ordersList.map((o: any) => o.id).filter(Boolean);
+
+    let orderItemsCount = 0;
+    let paymentsCount = 0;
+    let paidAmount = 0;
+    let activeInvoicesCount = 0;
+    let draftOrVoidInvoicesCount = 0;
+    let totalInvoicesCount = 0;
+
+    if (orderIds.length > 0) {
+      const [itemsRes, payRes, invRes, snapRemote] = await Promise.all([
+        supabase.from('order_items').select('id').in('order_id', orderIds),
+        supabase.from('payments').select('id, amount').in('order_id', orderIds),
+        supabase.from('invoices').select('id, invoice_number').in('order_id', orderIds),
+        fetchVerifiedSiteSetting<Record<string, { status?: string }>>('kanchi_invoice_snapshots').catch(() => null),
+      ]);
+
+      if (itemsRes.error) throw new Error(`Failed to inspect order items: ${itemsRes.error.message}`);
+      if (payRes.error) throw new Error(`Failed to inspect customer payments: ${payRes.error.message}`);
+      if (invRes.error) throw new Error(`Failed to inspect customer invoices: ${invRes.error.message}`);
+
+      orderItemsCount = Array.isArray(itemsRes.data) ? itemsRes.data.length : 0;
+      const pays = Array.isArray(payRes.data) ? payRes.data : [];
+      paymentsCount = pays.length;
+      paidAmount = roundCurrency(pays.reduce((s, r: any) => s + (Number(r.amount) || 0), 0));
+      if (paidAmount <= 0) {
+        paidAmount = roundCurrency(
+          ordersList.reduce((s, r: any) => s + Math.max(0, Number(r.advance_amount) || 0), 0)
+        );
+      }
+
+      const invs = Array.isArray(invRes.data) ? invRes.data : [];
+      totalInvoicesCount = invs.length;
+      invs.forEach((inv: any) => {
+        const st = String(inv.status || snapRemote?.[inv.invoice_number]?.status || 'Active');
+        if (['Draft', 'Voided', 'Cancelled'].includes(st)) {
+          draftOrVoidInvoicesCount++;
+        } else {
+          activeInvoicesCount++;
+        }
+      });
+    }
+
+    let messagesCount = 0;
+    let leadsCount = 0;
+    if (normPhone) {
+      const [msgRes, leadRes] = await Promise.all([
+        supabase.from('customer_messages').select('id, phone'),
+        supabase.from('customer_leads').select('id, phone'),
+      ]);
+      if (!msgRes.error && Array.isArray(msgRes.data)) {
+        messagesCount = msgRes.data.filter((m: any) => normalizeMobile(m.phone) === normPhone).length;
+      }
+      if (!leadRes.error && Array.isArray(leadRes.data)) {
+        leadsCount = leadRes.data.filter((l: any) => normalizeMobile(l.phone) === normPhone).length;
+      }
+    }
+
+    let activeOrdersCount = 0;
+    let cancelledOrdersCount = 0;
+    let archivedOrdersCount = 0;
+    let hasCompletedGenuineOrder = false;
+
+    ordersList.forEach((o: any) => {
+      const st = String(o.order_status || 'Pending');
+      const notesStr = String(o.notes || '');
+      const isArch = /\[Archived:\s*true\]/i.test(notesStr);
+      const isTest = /\[TestOrder:\s*true\]/i.test(notesStr);
+      if (isArch) archivedOrdersCount++;
+      if (st === 'Cancelled') cancelledOrdersCount++;
+      else if (!isArch) activeOrdersCount++;
+      if (st === 'Completed' && !isTest) hasCompletedGenuineOrder = true;
+    });
+
+    const totalOrdersCount = ordersList.length;
+    const canHardDeleteClean = totalOrdersCount === 0;
+    const canTestCleanupDelete =
+      totalOrdersCount > 0 && paymentsCount === 0 && activeInvoicesCount === 0 && !hasCompletedGenuineOrder;
+
+    return {
+      customerId: id,
+      customerCode: localCust ? formatCustomerDisplayId(localCust) : formatCustomerDisplayId(id),
+      customerName: String((custRow as any).name || localCust?.name || 'Customer'),
+      mobile: normPhone,
+      isArchived: Boolean((custRow as any).is_archived ?? localCust?.isArchived),
+      activeOrdersCount,
+      cancelledOrdersCount,
+      archivedOrdersCount,
+      totalOrdersCount,
+      orderItemsCount,
+      paymentsCount,
+      paidAmount,
+      activeInvoicesCount,
+      draftOrVoidInvoicesCount,
+      totalInvoicesCount,
+      messagesCount,
+      leadsCount,
+      canHardDeleteClean,
+      canTestCleanupDelete,
+    };
+  },
+
+  async archiveCustomerSafely(id: string, reason?: string): Promise<Customer> {
+    const cleanReason = reason?.trim() || undefined;
+    const existing = this.getById(id);
+    const nowIso = new Date().toISOString();
+
+    if (isSupabaseConfigured && isValidUuid(id)) {
+      if (!(await hasAuthenticatedSession())) {
+        throw new Error('Admin authentication required to archive customer records.');
+      }
+
+      let confirmed = false;
+      if (!unavailableCustomerRpcs.has('archive_customer_safely')) {
+        const { data, error } = await supabase.rpc('archive_customer_safely', {
+          p_customer_id: id,
+          p_reason: cleanReason || null,
+        });
+        if (!error && (data as any)?.archived) {
+          confirmed = true;
+        } else if (error && isMissingCustomerRpcError(error)) {
+          unavailableCustomerRpcs.add('archive_customer_safely');
+        } else if (error) {
+          throw new Error(`Failed to archive customer in Supabase: ${error.message}`);
+        }
+      }
+
+      if (!confirmed) {
+        const currentMap =
+          (await fetchVerifiedSiteSetting<CustomerArchiveMap>(SITE_SETTING_CUSTOMER_ARCHIVES_KEY).catch(() => null)) || {};
+        currentMap[id] = {
+          isArchived: true,
+          archivedAt: nowIso,
+          archiveReason: cleanReason,
+        };
+        const { error: saveErr } = await upsertVerifiedSiteSetting(SITE_SETTING_CUSTOMER_ARCHIVES_KEY, currentMap);
+        if (saveErr) {
+          throw new Error(`Failed to persist customer archive status: ${saveErr.message}`);
+        }
+      }
+    }
+
+    const updated: Customer = {
+      ...(existing || {
+        id,
+        customerCode: formatCustomerDisplayId(id),
+        name: 'Customer',
+        mobile: '',
+        marketingConsent: false,
+        createdAt: nowIso,
+      }),
+      isArchived: true,
+      archivedAt: nowIso,
+      archiveReason: cleanReason,
+      updatedAt: nowIso,
+    };
+
+    saveExtMetaEntry(updated);
+    const nextList = this.getAll().map((c) => (c.id === id ? updated : c));
+    saveCustomersToLocalCache(nextList);
+    emitAdminDataUpdated(['customers', 'orders', 'dashboard']);
+    return updated;
+  },
+
+  async restoreCustomerSafely(id: string): Promise<Customer> {
+    const existing = this.getById(id);
+    const nowIso = new Date().toISOString();
+
+    if (isSupabaseConfigured && isValidUuid(id)) {
+      if (!(await hasAuthenticatedSession())) {
+        throw new Error('Admin authentication required to restore customer records.');
+      }
+
+      let confirmed = false;
+      if (!unavailableCustomerRpcs.has('restore_customer_safely')) {
+        const { data, error } = await supabase.rpc('restore_customer_safely', {
+          p_customer_id: id,
+        });
+        if (!error && (data as any)?.restored) {
+          confirmed = true;
+        } else if (error && isMissingCustomerRpcError(error)) {
+          unavailableCustomerRpcs.add('restore_customer_safely');
+        } else if (error) {
+          throw new Error(`Failed to restore customer in Supabase: ${error.message}`);
+        }
+      }
+
+      if (!confirmed) {
+        const currentMap =
+          (await fetchVerifiedSiteSetting<CustomerArchiveMap>(SITE_SETTING_CUSTOMER_ARCHIVES_KEY).catch(() => null)) || {};
+        delete currentMap[id];
+        const { error: saveErr } = await upsertVerifiedSiteSetting(SITE_SETTING_CUSTOMER_ARCHIVES_KEY, currentMap);
+        if (saveErr) {
+          throw new Error(`Failed to clear customer archive status: ${saveErr.message}`);
+        }
+      }
+    }
+
+    const updated: Customer = {
+      ...(existing || {
+        id,
+        customerCode: formatCustomerDisplayId(id),
+        name: 'Customer',
+        mobile: '',
+        marketingConsent: false,
+        createdAt: nowIso,
+      }),
+      isArchived: false,
+      archivedAt: undefined,
+      archiveReason: undefined,
+      updatedAt: nowIso,
+    };
+
+    saveExtMetaEntry(updated);
+    const nextList = this.getAll().map((c) => (c.id === id ? updated : c));
+    saveCustomersToLocalCache(nextList);
+    emitAdminDataUpdated(['customers', 'orders', 'dashboard']);
+    return updated;
+  },
+
+  async deleteCustomerSafely(
+    id: string,
+    options: { cleanupTestOrders?: boolean } = {}
+  ): Promise<{ deleted: true; customerId: string; customerName: string; cleanedOrdersCount: number }> {
+    const cleanupTestOrders = Boolean(options.cleanupTestOrders);
+    const deps = await this.inspectCustomerDependencies(id);
+
+    if (deps.totalOrdersCount > 0 && !cleanupTestOrders) {
+      throw new Error(
+        `CUSTOMER_HAS_DEPENDENT_ORDERS: ${deps.customerName} (${deps.customerCode}) has ${deps.totalOrdersCount} linked order(s) (${deps.paymentsCount} payment(s), ${deps.activeInvoicesCount} active invoice(s)). Archive customer instead, or remove eligible test orders first.`
+      );
+    }
+
+    if (
+      cleanupTestOrders &&
+      (deps.paymentsCount > 0 || deps.activeInvoicesCount > 0) &&
+      !deps.canTestCleanupDelete
+    ) {
+      throw new Error(
+        `CUSTOMER_HAS_FINANCIAL_RECORDS: ${deps.customerName} has genuine payment history (${deps.paymentsCount} payment(s), ₹${deps.paidAmount}) or active issued invoices (${deps.activeInvoicesCount}). Archive customer instead to preserve financial records.`
+      );
+    }
+
+    let cleanedOrdersCount = 0;
+
+    if (isSupabaseConfigured && isValidUuid(id)) {
+      if (!(await hasAuthenticatedSession())) {
+        throw new Error('Admin authentication required to delete customers in Supabase.');
+      }
+
+      let deletedConfirmed = false;
+      if (!unavailableCustomerRpcs.has('delete_customer_safely')) {
+        const { data: rpcData, error: rpcErr } = await supabase.rpc('delete_customer_safely', {
+          p_customer_id: id,
+          p_cleanup_test_orders: cleanupTestOrders,
+        });
+        if (!rpcErr && (rpcData as any)?.deleted === true) {
+          deletedConfirmed = true;
+          cleanedOrdersCount = Number((rpcData as any)?.cleaned_test_orders_count || 0);
+        } else if (rpcErr && isMissingCustomerRpcError(rpcErr)) {
+          unavailableCustomerRpcs.add('delete_customer_safely');
+        } else if (rpcErr) {
+          throw new Error(`Failed to delete customer in Supabase: ${rpcErr.message}`);
+        } else {
+          throw new Error('Supabase did not confirm customer deletion.');
+        }
+      }
+
+      if (!deletedConfirmed) {
+        if (cleanupTestOrders && deps.totalOrdersCount > 0) {
+          const { data: linkedOrders, error: ordSelErr } = await supabase
+            .from('orders')
+            .select('id')
+            .eq('customer_id', id);
+          if (ordSelErr) {
+            throw new Error(`Failed to load linked orders during cleanup: ${ordSelErr.message}`);
+          }
+          for (const ord of linkedOrders || []) {
+            await orderService.deleteOrderSafely((ord as any).id, { confirmTestCleanup: true });
+            cleanedOrdersCount++;
+          }
+        }
+
+        const { data: deletedRows, error } = await supabase
+          .from('customers')
+          .delete()
+          .eq('id', id)
+          .select('id');
+
+        if (error) {
+          if (error.code === '23503') {
+            throw new Error(
+              `Cannot delete ${deps.customerName} because related order records still reference this customer in Supabase. Archive the customer or remove eligible test orders first.`
+            );
+          }
+          throw new Error(`Failed to delete customer from Supabase (${error.code || 'DB'}): ${error.message}`);
+        }
+        if (!Array.isArray(deletedRows) || deletedRows.length === 0) {
+          throw new Error(
+            'Customer could not be deleted in Supabase (0 rows affected). Verify admin privileges and RLS policies.'
+          );
+        }
+      }
+    } else if (cleanupTestOrders && deps.totalOrdersCount > 0) {
+      const custOrders = this.getCustomerOrders(id);
+      for (const ord of custOrders) {
+        await orderService.deleteOrderSafely(ord.id, { confirmTestCleanup: true });
+        cleanedOrdersCount++;
+      }
+    }
+
     const customers = this.getAll().filter((c) => c.id !== id);
     saveCustomersToLocalCache(customers);
+    emitAdminDataUpdated(['customers', 'orders', 'invoices', 'kitchen', 'payments', 'leads', 'messages', 'dashboard']);
+    return {
+      deleted: true,
+      customerId: id,
+      customerName: deps.customerName,
+      cleanedOrdersCount,
+    };
+  },
+
+  async deleteAsync(id: string): Promise<void> {
+    await this.deleteCustomerSafely(id, { cleanupTestOrders: false });
   },
 
   // Backward-compatible synchronous wrappers preserved where needed (no silent marketing opt-in)
@@ -812,26 +1297,40 @@ export const customerService = {
     ordersList?: Order[]
   ): {
     orderCount: number;
+    activeOrderCount: number;
+    cancelledOrderCount: number;
     totalSpent: number;
     totalPaid: number;
     balanceDue: number;
     lastOrderDate: string | null;
   } {
     const orders = this.getCustomerOrders(customerOrId, ordersList);
+    const activeOrders = orders.filter((o) => o.status !== 'Cancelled');
+    const cancelledOrders = orders.filter((o) => o.status === 'Cancelled');
+
     let totalSpent = 0;
     let totalPaid = 0;
     let balanceDue = 0;
+
     orders.forEach((o) => {
       const s = calculateOrderPaymentSummary(o.totalAmount, o.payments);
-      totalSpent += s.totalAmount;
       totalPaid += s.totalPaid;
-      balanceDue += s.balanceDue;
+      if (o.status !== 'Cancelled') {
+        totalSpent += s.totalAmount;
+        balanceDue += s.balanceDue;
+      }
     });
+
+    const dateSource = activeOrders.length > 0 ? activeOrders : orders;
     const lastOrderDate =
-      orders.length > 0 ? orders[0].orderDate || orders[0].createdAt.split('T')[0] : null;
+      dateSource.length > 0
+        ? dateSource[0].orderDate || dateSource[0].createdAt.split('T')[0]
+        : null;
 
     return {
-      orderCount: orders.length,
+      orderCount: activeOrders.length,
+      activeOrderCount: activeOrders.length,
+      cancelledOrderCount: cancelledOrders.length,
       totalSpent,
       totalPaid,
       balanceDue,

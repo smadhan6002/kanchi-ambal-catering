@@ -283,12 +283,18 @@ export const kitchenSheetService = {
     return this.save(sheet);
   },
 
-  delete(orderId: string): void {
-    const sheets = this.getAll().filter((s) => s.orderId !== orderId);
+  delete(orderId: string, orderNumber?: string): void {
+    const sheets = this.getAll().filter((s) => {
+      if (s.orderId === orderId) return false;
+      if (orderNumber && s.orderId === orderNumber) return false;
+      return true;
+    });
     localStorage.setItem(KITCHEN_SHEETS_KEY, JSON.stringify(sheets));
 
     if (isSupabaseConfigured) {
-      upsertVerifiedSiteSetting(SITE_SETTING_KITCHEN_SHEETS_KEY, sheets).catch(() => {});
+      upsertVerifiedSiteSetting(SITE_SETTING_KITCHEN_SHEETS_KEY, sheets).catch((err) => {
+        console.warn('[kitchenSheetService] Failed to sync kitchen sheet removal:', err);
+      });
     }
   },
 };

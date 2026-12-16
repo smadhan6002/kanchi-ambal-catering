@@ -22,6 +22,8 @@ import {
 import { dishService } from './dishService';
 import { resolveDishCategoryId } from '../utils/foodLocalization';
 import { customerService, isValidUuid } from './customerService';
+import { fetchVerifiedSiteSetting, upsertVerifiedSiteSetting } from './settingsService';
+import { emitAdminDataUpdated } from '../utils/adminSync';
 
 const unavailableOrderRpcs = new Set<string>();
 
@@ -132,9 +134,44 @@ interface SupabaseOrderRow {
   kitchen_sheet_status?: string | null;
   notes?: string | null;
   admin_notes?: string | null;
+  is_archived?: boolean | null;
+  cancelled_at?: string | null;
+  cancellation_reason?: string | null;
+  is_test_order?: boolean | null;
   invoice_generated?: boolean | null;
   created_at?: string;
   updated_at?: string;
+}
+
+export interface OrderDeletionSafety {
+  orderId: string;
+  orderNumber: string;
+  customerId?: string;
+  customerName: string;
+  orderStatus: OrderStatus;
+  paymentStatus: string;
+  isArchived: boolean;
+  isTestOrder?: boolean;
+  itemsCount: number;
+  paymentCount: number;
+  paidAmount: number;
+  activeInvoiceCount: number;
+  draftOrVoidInvoiceCount: number;
+  invoiceCount: number;
+  canHardDelete: boolean;
+  canTestCleanup: boolean;
+  recommendedAction: 'hard_delete' | 'cancel_or_void_first';
+}
+
+export interface OrderDeleteResult {
+  mode: 'hard_delete' | 'cancel_archive' | 'cancel' | 'archive' | 'restore';
+  orderId: string;
+  orderNumber: string;
+  deleted: boolean;
+  archived: boolean;
+  deletedItemsCount?: number;
+  deletedInvoicesCount?: number;
+  deletedPaymentsCount?: number;
 }
 
 interface PackedItemMeta {
@@ -172,6 +209,9 @@ function parsePackedNotes(notesStr?: string | null): {
   alternativeMobile: string;
   adminNotes: string;
   kitchenSheetStatus: string;
+  isArchived: boolean;
+  isTestOrder: boolean;
+  cancellationReason: string;
   itemMeta: PackedItemMeta[];
   cleanNotes: string;
 } {
@@ -186,6 +226,9 @@ function parsePackedNotes(notesStr?: string | null): {
   let alternativeMobile = '';
   let adminNotes = '';
   let kitchenSheetStatus = '';
+  let isArchived = false;
+  let isTestOrder = false;
+  let cancellationReason = '';
   let itemMeta: PackedItemMeta[] = [];
   let cleanNotes = notesStr || '';
 
@@ -213,6 +256,10 @@ function parsePackedNotes(notesStr?: string | null): {
     const rawAdmin = extractTag('AdminNotes');
     if (rawAdmin) adminNotes = safeDecode(rawAdmin);
     kitchenSheetStatus = extractTag('Kitchen');
+    isArchived = extractTag('Archived').toLowerCase() === 'true';
+    isTestOrder = extractTag('TestOrder').toLowerCase() === 'true';
+    const rawCancelReason = extractTag('CancelReason');
+    if (rawCancelReason) cancellationReason = safeDecode(rawCancelReason);
     const rawItemMeta = extractTag('ItemMeta');
     if (rawItemMeta) {
       try {
@@ -254,6 +301,9 @@ function parsePackedNotes(notesStr?: string | null): {
     alternativeMobile,
     adminNotes,
     kitchenSheetStatus,
+    isArchived,
+    isTestOrder,
+    cancellationReason,
     itemMeta,
     cleanNotes,
   };
@@ -271,6 +321,9 @@ function packOrderNotes(order: {
   alternativeMobile?: string;
   adminNotes?: string;
   kitchenSheetStatus?: string;
+  isArchived?: boolean;
+  isTestOrder?: boolean;
+  cancellationReason?: string;
   items?: Order['items'];
 }, cleanNotes: string): string {
   const tokens: string[] = [];
@@ -286,6 +339,15 @@ function packOrderNotes(order: {
   if (order.adminNotes?.trim()) tokens.push(`[AdminNotes: ${safeEncode(order.adminNotes.trim())}]`);
   if (order.kitchenSheetStatus && order.kitchenSheetStatus !== 'Not Prepared') {
     tokens.push(`[Kitchen: ${sanitizeTagValue(order.kitchenSheetStatus)}]`);
+  }
+  if (order.isArchived) {
+    tokens.push('[Archived: true]');
+  }
+  if (order.isTestOrder) {
+    tokens.push('[TestOrder: true]');
+  }
+  if (order.cancellationReason?.trim()) {
+    tokens.push(`[CancelReason: ${safeEncode(order.cancellationReason.trim())}]`);
   }
   if (Array.isArray(order.items) && order.items.length > 0) {
     const compactMeta: PackedItemMeta[] = [];
@@ -426,6 +488,12 @@ function mapRowToOrder(row: SupabaseOrderRow): { order: Order; itemMeta: PackedI
     kitchenSheetStatus,
     notes,
     adminNotes,
+    isArchived: Boolean(row.is_archived) || parsed.isArchived || undefined,
+    cancelledAt: row.cancelled_at || undefined,
+    cancellationReason: normalizeField(row.cancellation_reason) || parsed.cancellationReason || undefined,
+    isTestOrder: Boolean(row.is_test_order) || parsed.isTestOrder || undefined,
+    recordedAdvanceFallback:
+      Number(row.advance_amount || 0) > 0 ? roundCurrency(Number(row.advance_amount)) : undefined,
     invoiceGenerated: Boolean(row.invoice_generated) || hasCachedInvoiceForOrder(row.id, orderNum),
     createdAt: row.created_at || new Date().toISOString(),
     updatedAt: row.updated_at || undefined,
@@ -1850,6 +1918,9 @@ export const orderService = {
         alternativeMobile: baseOrder.alternativeMobile,
         adminNotes: nextAdminNotes,
         kitchenSheetStatus: baseOrder.kitchenSheetStatus,
+        isArchived: data.status && data.status !== 'Cancelled' ? false : baseOrder.isArchived,
+        cancellationReason:
+          data.status && data.status !== 'Cancelled' ? undefined : baseOrder.cancellationReason,
         items: nextItems,
       },
       cleanNoteText
@@ -1957,27 +2028,793 @@ export const orderService = {
     return orders[idx];
   },
 
-  async delete(id: string): Promise<void> {
-    const orders = this.getAll().filter((o) => o.id !== id && o.orderNumber !== id);
-    localStorage.setItem(ORDERS_KEY, JSON.stringify(orders));
+  async inspectOrderDeletionSafety(idOrNumber: string): Promise<OrderDeletionSafety> {
+    const localMatch = this.getAll().find((o) => o.id === idOrNumber || o.orderNumber === idOrNumber);
+    const isUuid = UUID_REGEX.test(idOrNumber);
 
-    if (isSupabaseConfigured) {
-      const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id);
-      if (isUuid) {
-        await supabase.from('payments').delete().eq('order_id', id);
-        await supabase.from('order_items').delete().eq('order_id', id);
-        await supabase.from('orders').delete().eq('id', id);
-      } else {
-        const { data } = await supabase.from('orders').select('id').eq('order_number', id).maybeSingle();
-        if (data && data.id) {
-          await supabase.from('payments').delete().eq('order_id', data.id);
-          await supabase.from('order_items').delete().eq('order_id', data.id);
-          await supabase.from('orders').delete().eq('id', data.id);
-        } else {
-          await supabase.from('orders').delete().eq('order_number', id);
+    const isMissingRpc = (err: { code?: string; message?: string; status?: number } | null) => {
+      if (!err) return false;
+      const msg = String(err.message || '').toLowerCase();
+      return (
+        err.code === 'PGRST202' ||
+        err.status === 404 ||
+        msg.includes('could not find the function') ||
+        (msg.includes('function') && msg.includes('does not exist'))
+      );
+    };
+
+    if (!isSupabaseConfigured) {
+      if (!localMatch) {
+        throw new Error('Order not found.');
+      }
+      const validPayments = getValidOrderPayments(localMatch.payments);
+      const paidAmount = roundCurrency(
+        validPayments.reduce((sum, p) => sum + (Number(p.amount) || 0), 0)
+      );
+      const cachedInvoices = (() => {
+        try {
+          const allInv = JSON.parse(localStorage.getItem('annapoorna_invoices') || '[]') as Array<{
+            id?: string;
+            orderId?: string;
+            orderNumber?: string;
+            status?: string;
+          }>;
+          return allInv.filter(
+            (inv) =>
+              inv.orderId === localMatch.id ||
+              (localMatch.orderNumber &&
+                (inv.orderId === localMatch.orderNumber || inv.orderNumber === localMatch.orderNumber))
+          );
+        } catch {
+          return [];
         }
+      })();
+      const activeInvoiceCount =
+        cachedInvoices.length > 0
+          ? cachedInvoices.filter((i) => !['Draft', 'Voided', 'Cancelled'].includes(i.status || 'Active')).length
+          : localMatch.invoiceGenerated
+          ? 1
+          : 0;
+      const draftOrVoidInvoiceCount = Math.max(0, cachedInvoices.length - activeInvoiceCount);
+      const invoiceCount = cachedInvoices.length || (localMatch.invoiceGenerated ? 1 : 0);
+      const paymentCount = validPayments.length;
+      const canHardDelete = paymentCount === 0 && activeInvoiceCount === 0 && paidAmount <= 0;
+      const canTestCleanup =
+        canHardDelete ||
+        Boolean(localMatch.isTestOrder) ||
+        localMatch.status === 'Pending' ||
+        localMatch.status === 'Cancelled';
+      return {
+        orderId: localMatch.id,
+        orderNumber: localMatch.orderNumber || localMatch.id,
+        customerId: localMatch.customerId,
+        customerName: localMatch.customerName,
+        orderStatus: localMatch.status,
+        paymentStatus: getOrderPaymentStatus(localMatch),
+        isArchived: Boolean(localMatch.isArchived),
+        isTestOrder: Boolean(localMatch.isTestOrder),
+        itemsCount: localMatch.items?.length || 0,
+        paymentCount,
+        paidAmount,
+        activeInvoiceCount,
+        draftOrVoidInvoiceCount,
+        invoiceCount,
+        canHardDelete,
+        canTestCleanup,
+        recommendedAction: canHardDelete ? 'hard_delete' : 'cancel_or_void_first',
+      };
+    }
+
+    if (!(await hasAuthenticatedSession())) {
+      throw new Error('Admin login is required to inspect or manage orders in Supabase.');
+    }
+
+    let resolvedRow: SupabaseOrderRow | null = null;
+    if (isUuid) {
+      const { data: ordRow, error: ordErr } = await supabase
+        .from('orders')
+        .select('*')
+        .eq('id', idOrNumber)
+        .maybeSingle();
+      if (ordErr) {
+        throw formatSupabaseError('Failed to verify order in Supabase', ordErr);
+      }
+      resolvedRow = (ordRow as SupabaseOrderRow | null) || null;
+    } else {
+      const { data: ordRow, error: ordErr } = await supabase
+        .from('orders')
+        .select('*')
+        .eq('order_number', idOrNumber)
+        .maybeSingle();
+      if (ordErr) {
+        throw formatSupabaseError('Failed to look up order by number in Supabase', ordErr);
+      }
+      resolvedRow = (ordRow as SupabaseOrderRow | null) || null;
+    }
+
+    if (!resolvedRow?.id) {
+      throw new Error(
+        `Order ${localMatch?.orderNumber || idOrNumber} does not exist in Supabase (it may already have been deleted).`
+      );
+    }
+
+    const orderUuid = resolvedRow.id;
+
+    if (!unavailableOrderRpcs.has('inspect_order_deletion_safety')) {
+      const { data: rpcData, error: rpcErr } = await supabase.rpc('inspect_order_deletion_safety', {
+        p_order_id: orderUuid,
+      });
+      if (!rpcErr && rpcData && typeof rpcData === 'object') {
+        const d = rpcData as Record<string, any>;
+        return {
+          orderId: String(d.order_id || orderUuid),
+          orderNumber: String(d.order_number || resolvedRow.order_number || orderUuid),
+          customerId: d.customer_id ? String(d.customer_id) : resolvedRow.customer_id || undefined,
+          customerName: String(d.customer_name || resolvedRow.customer_name || 'Customer'),
+          orderStatus: (d.order_status || resolvedRow.order_status || 'Pending') as OrderStatus,
+          paymentStatus: String(d.payment_status || resolvedRow.payment_status || 'Unpaid'),
+          isArchived: Boolean(d.is_archived),
+          isTestOrder: Boolean(d.is_test_order),
+          itemsCount: Number(d.items_count || 0),
+          paymentCount: Number(d.payment_count || 0),
+          paidAmount: roundCurrency(Number(d.paid_amount || 0)),
+          activeInvoiceCount: Number(d.active_invoice_count ?? d.invoice_count ?? 0),
+          draftOrVoidInvoiceCount: Number(d.draft_or_void_invoice_count || 0),
+          invoiceCount: Number(d.invoice_count || 0),
+          canHardDelete: Boolean(d.can_hard_delete),
+          canTestCleanup: Boolean(d.can_test_cleanup ?? d.can_hard_delete),
+          recommendedAction: d.can_hard_delete ? 'hard_delete' : 'cancel_or_void_first',
+        };
+      }
+      if (rpcErr && isMissingRpc(rpcErr)) {
+        unavailableOrderRpcs.add('inspect_order_deletion_safety');
+      } else if (rpcErr) {
+        throw formatSupabaseError('Failed to verify order financial records', rpcErr);
       }
     }
+
+    const [itemsRes, payRes, invRes, snapRemote] = await Promise.all([
+      supabase.from('order_items').select('id').eq('order_id', orderUuid),
+      supabase.from('payments').select('id, amount').eq('order_id', orderUuid),
+      supabase.from('invoices').select('id, invoice_number, total_amount').eq('order_id', orderUuid),
+      fetchVerifiedSiteSetting<Record<string, { status?: string; isTestInvoice?: boolean }>>('kanchi_invoice_snapshots').catch(() => null),
+    ]);
+
+    if (itemsRes.error) {
+      throw formatSupabaseError('Failed to verify order items', itemsRes.error);
+    }
+    if (payRes.error) {
+      throw formatSupabaseError('Failed to verify order payment records', payRes.error);
+    }
+    if (invRes.error) {
+      throw formatSupabaseError('Failed to verify order invoice records', invRes.error);
+    }
+
+    const itemsCount = Array.isArray(itemsRes.data) ? itemsRes.data.length : 0;
+    const paymentRows = Array.isArray(payRes.data) ? payRes.data : [];
+    const invoiceRows = Array.isArray(invRes.data) ? invRes.data : [];
+    const paymentCount = paymentRows.length;
+    const paidFromRows = roundCurrency(
+      paymentRows.reduce((sum, r: any) => sum + (Number(r.amount) || 0), 0)
+    );
+    const legacyAdvance = roundCurrency(Number(resolvedRow.advance_amount || 0));
+    const paidAmount = paidFromRows > 0 ? paidFromRows : legacyAdvance;
+
+    let activeInvoiceCount = 0;
+    let draftOrVoidInvoiceCount = 0;
+    invoiceRows.forEach((inv: any) => {
+      const snap = snapRemote?.[inv.invoice_number];
+      const st = String(inv.status || snap?.status || 'Active');
+      if (['Draft', 'Voided', 'Cancelled'].includes(st)) {
+        draftOrVoidInvoiceCount++;
+      } else {
+        activeInvoiceCount++;
+      }
+    });
+
+    const invoiceCount = invoiceRows.length;
+    const parsedNotes = parsePackedNotes(resolvedRow.notes);
+    const orderStatus = (resolvedRow.order_status || resolvedRow.status || 'Pending') as OrderStatus;
+    const isTestOrder = Boolean(resolvedRow.is_test_order) || parsedNotes.isTestOrder;
+    const canHardDelete = paymentCount === 0 && activeInvoiceCount === 0 && legacyAdvance <= 0;
+    const canTestCleanup =
+      canHardDelete || isTestOrder || orderStatus === 'Pending' || orderStatus === 'Cancelled';
+
+    return {
+      orderId: orderUuid,
+      orderNumber: resolvedRow.order_number || localMatch?.orderNumber || orderUuid,
+      customerId: resolvedRow.customer_id || undefined,
+      customerName: resolvedRow.customer_name || 'Customer',
+      orderStatus,
+      paymentStatus: resolvedRow.payment_status || 'Unpaid',
+      isArchived: Boolean(resolvedRow.is_archived) || parsedNotes.isArchived,
+      isTestOrder,
+      itemsCount,
+      paymentCount,
+      paidAmount,
+      activeInvoiceCount,
+      draftOrVoidInvoiceCount,
+      invoiceCount,
+      canHardDelete,
+      canTestCleanup,
+      recommendedAction: canHardDelete ? 'hard_delete' : 'cancel_or_void_first',
+    };
+  },
+
+  async cancelOrderSafely(
+    idOrNumber: string,
+    reason?: string,
+    markInvoicesCancelled = false
+  ): Promise<OrderDeleteResult> {
+    const cleanReason = reason?.trim() || undefined;
+    const localMatch = this.getAll().find((o) => o.id === idOrNumber || o.orderNumber === idOrNumber);
+
+    if (!isSupabaseConfigured) {
+      if (!localMatch) throw new Error('Order not found.');
+      const nowIso = new Date().toISOString();
+      const nextOrders = this.getAll().map((o) =>
+        o.id === localMatch.id || o.orderNumber === localMatch.orderNumber
+          ? {
+              ...o,
+              status: 'Cancelled' as OrderStatus,
+              cancelledAt: o.cancelledAt || nowIso,
+              cancellationReason: cleanReason || o.cancellationReason,
+            }
+          : o
+      );
+      localStorage.setItem(ORDERS_KEY, JSON.stringify(nextOrders));
+      emitAdminDataUpdated(['orders', 'customers', 'kitchen', 'payments', 'invoices', 'dashboard']);
+      return {
+        mode: 'cancel',
+        orderId: localMatch.id,
+        orderNumber: localMatch.orderNumber || localMatch.id,
+        deleted: false,
+        archived: Boolean(localMatch.isArchived),
+      };
+    }
+
+    if (!(await hasAuthenticatedSession())) {
+      throw new Error('Admin authentication required to cancel orders in Supabase.');
+    }
+
+    const safety = await this.inspectOrderDeletionSafety(idOrNumber);
+    const orderUuid = safety.orderId;
+    const isMissingRpc = (err: { code?: string; message?: string; status?: number } | null) => {
+      if (!err) return false;
+      const msg = String(err.message || '').toLowerCase();
+      return (
+        err.code === 'PGRST202' ||
+        err.status === 404 ||
+        msg.includes('could not find the function') ||
+        (msg.includes('function') && msg.includes('does not exist'))
+      );
+    };
+
+    let confirmed = false;
+    if (!unavailableOrderRpcs.has('cancel_order_safely')) {
+      const { data: rpcData, error: rpcErr } = await supabase.rpc('cancel_order_safely', {
+        p_order_id: orderUuid,
+        p_reason: cleanReason || null,
+        p_mark_invoices_cancelled: markInvoicesCancelled,
+      });
+      if (!rpcErr && rpcData && typeof rpcData === 'object' && (rpcData as any).cancelled === true) {
+        confirmed = true;
+      } else if (rpcErr && isMissingRpc(rpcErr)) {
+        unavailableOrderRpcs.add('cancel_order_safely');
+      } else if (rpcErr) {
+        throw formatSupabaseError('Failed to cancel order in Supabase', rpcErr);
+      } else {
+        throw new Error('Supabase did not confirm order cancellation.');
+      }
+    }
+
+    if (!confirmed) {
+      const { data: ordRow, error: fetchErr } = await supabase
+        .from('orders')
+        .select('*')
+        .eq('id', orderUuid)
+        .maybeSingle();
+      if (fetchErr || !ordRow) {
+        throw formatSupabaseError('Failed to load order before cancellation', fetchErr);
+      }
+      const mapped = mapRowToOrder(ordRow as SupabaseOrderRow).order;
+      const updatedNotes = packOrderNotes(
+        {
+          ...mapped,
+          cancellationReason: cleanReason || mapped.cancellationReason,
+        },
+        mapped.notes || ''
+      );
+      const { data: updatedRows, error: updErr } = await supabase
+        .from('orders')
+        .update({
+          order_status: 'Cancelled',
+          notes: updatedNotes,
+        })
+        .eq('id', orderUuid)
+        .select('id');
+      if (updErr) {
+        throw formatSupabaseError('Failed to cancel order in Supabase', updErr);
+      }
+      if (!Array.isArray(updatedRows) || updatedRows.length === 0) {
+        throw new Error('Order could not be cancelled in Supabase (0 rows updated). Verify admin permissions.');
+      }
+      confirmed = true;
+    }
+
+    const nowIso = new Date().toISOString();
+    const nextOrders = this.getAll().map((o) =>
+      o.id === orderUuid || o.id === idOrNumber || o.orderNumber === safety.orderNumber
+        ? {
+            ...o,
+            status: 'Cancelled' as OrderStatus,
+            cancelledAt: o.cancelledAt || nowIso,
+            cancellationReason: cleanReason || o.cancellationReason,
+          }
+        : o
+    );
+    localStorage.setItem(ORDERS_KEY, JSON.stringify(nextOrders));
+    emitAdminDataUpdated(['orders', 'customers', 'kitchen', 'payments', 'invoices', 'dashboard']);
+
+    return {
+      mode: 'cancel',
+      orderId: orderUuid,
+      orderNumber: safety.orderNumber,
+      deleted: false,
+      archived: safety.isArchived,
+    };
+  },
+
+  async archiveOrderSafely(idOrNumber: string, reason?: string): Promise<OrderDeleteResult> {
+    const cleanReason = reason?.trim() || undefined;
+    const localMatch = this.getAll().find((o) => o.id === idOrNumber || o.orderNumber === idOrNumber);
+
+    if (!isSupabaseConfigured) {
+      if (!localMatch) throw new Error('Order not found.');
+      const nextOrders = this.getAll().map((o) =>
+        o.id === localMatch.id || o.orderNumber === localMatch.orderNumber
+          ? {
+              ...o,
+              isArchived: true,
+              cancellationReason: cleanReason || o.cancellationReason,
+            }
+          : o
+      );
+      localStorage.setItem(ORDERS_KEY, JSON.stringify(nextOrders));
+      emitAdminDataUpdated(['orders', 'customers', 'kitchen', 'payments', 'invoices', 'dashboard']);
+      return {
+        mode: 'archive',
+        orderId: localMatch.id,
+        orderNumber: localMatch.orderNumber || localMatch.id,
+        deleted: false,
+        archived: true,
+      };
+    }
+
+    if (!(await hasAuthenticatedSession())) {
+      throw new Error('Admin authentication required to archive orders in Supabase.');
+    }
+
+    const safety = await this.inspectOrderDeletionSafety(idOrNumber);
+    const orderUuid = safety.orderId;
+    const isMissingRpc = (err: { code?: string; message?: string; status?: number } | null) => {
+      if (!err) return false;
+      const msg = String(err.message || '').toLowerCase();
+      return (
+        err.code === 'PGRST202' ||
+        err.status === 404 ||
+        msg.includes('could not find the function') ||
+        (msg.includes('function') && msg.includes('does not exist'))
+      );
+    };
+
+    let confirmed = false;
+    if (!unavailableOrderRpcs.has('archive_order_safely')) {
+      const { data: rpcData, error: rpcErr } = await supabase.rpc('archive_order_safely', {
+        p_order_id: orderUuid,
+        p_reason: cleanReason || null,
+      });
+      if (!rpcErr && rpcData && typeof rpcData === 'object' && (rpcData as any).archived === true) {
+        confirmed = true;
+      } else if (rpcErr && isMissingRpc(rpcErr)) {
+        unavailableOrderRpcs.add('archive_order_safely');
+      } else if (rpcErr) {
+        throw formatSupabaseError('Failed to archive order in Supabase', rpcErr);
+      } else {
+        throw new Error('Supabase did not confirm order archival.');
+      }
+    }
+
+    if (!confirmed) {
+      const { data: ordRow, error: fetchErr } = await supabase
+        .from('orders')
+        .select('*')
+        .eq('id', orderUuid)
+        .maybeSingle();
+      if (fetchErr || !ordRow) {
+        throw formatSupabaseError('Failed to load order before archival', fetchErr);
+      }
+      const mapped = mapRowToOrder(ordRow as SupabaseOrderRow).order;
+      const updatedNotes = packOrderNotes(
+        {
+          ...mapped,
+          isArchived: true,
+          cancellationReason: cleanReason || mapped.cancellationReason,
+        },
+        mapped.notes || ''
+      );
+      const { data: updatedRows, error: updErr } = await supabase
+        .from('orders')
+        .update({ notes: updatedNotes })
+        .eq('id', orderUuid)
+        .select('id');
+      if (updErr) {
+        throw formatSupabaseError('Failed to archive order in Supabase', updErr);
+      }
+      if (!Array.isArray(updatedRows) || updatedRows.length === 0) {
+        throw new Error('Order could not be archived in Supabase (0 rows updated). Verify admin permissions.');
+      }
+      confirmed = true;
+    }
+
+    const nextOrders = this.getAll().map((o) =>
+      o.id === orderUuid || o.id === idOrNumber || o.orderNumber === safety.orderNumber
+        ? {
+            ...o,
+            isArchived: true,
+            cancellationReason: cleanReason || o.cancellationReason,
+          }
+        : o
+    );
+    localStorage.setItem(ORDERS_KEY, JSON.stringify(nextOrders));
+    emitAdminDataUpdated(['orders', 'customers', 'kitchen', 'payments', 'invoices', 'dashboard']);
+
+    return {
+      mode: 'archive',
+      orderId: orderUuid,
+      orderNumber: safety.orderNumber,
+      deleted: false,
+      archived: true,
+    };
+  },
+
+  async restoreOrderSafely(idOrNumber: string, nextStatus?: OrderStatus): Promise<OrderDeleteResult> {
+    const localMatch = this.getAll().find((o) => o.id === idOrNumber || o.orderNumber === idOrNumber);
+    const computeRestoredStatus = (cur: OrderStatus): OrderStatus => {
+      if (nextStatus && nextStatus !== 'Cancelled') return nextStatus;
+      return cur === 'Cancelled' ? 'Pending' : cur;
+    };
+
+    if (!isSupabaseConfigured) {
+      if (!localMatch) throw new Error('Order not found.');
+      const targetStatus = computeRestoredStatus(localMatch.status);
+      const nextOrders = this.getAll().map((o) =>
+        o.id === localMatch.id || o.orderNumber === localMatch.orderNumber
+          ? { ...o, isArchived: false, status: targetStatus }
+          : o
+      );
+      localStorage.setItem(ORDERS_KEY, JSON.stringify(nextOrders));
+      emitAdminDataUpdated(['orders', 'customers', 'kitchen', 'payments', 'invoices', 'dashboard']);
+      return {
+        mode: 'restore',
+        orderId: localMatch.id,
+        orderNumber: localMatch.orderNumber || localMatch.id,
+        deleted: false,
+        archived: false,
+      };
+    }
+
+    if (!(await hasAuthenticatedSession())) {
+      throw new Error('Admin authentication required to restore orders in Supabase.');
+    }
+
+    const safety = await this.inspectOrderDeletionSafety(idOrNumber);
+    const orderUuid = safety.orderId;
+    const targetStatus = computeRestoredStatus(safety.orderStatus);
+    const isMissingRpc = (err: { code?: string; message?: string; status?: number } | null) => {
+      if (!err) return false;
+      const msg = String(err.message || '').toLowerCase();
+      return (
+        err.code === 'PGRST202' ||
+        err.status === 404 ||
+        msg.includes('could not find the function') ||
+        (msg.includes('function') && msg.includes('does not exist'))
+      );
+    };
+
+    let confirmed = false;
+    if (!unavailableOrderRpcs.has('restore_order_safely')) {
+      const { data: rpcData, error: rpcErr } = await supabase.rpc('restore_order_safely', {
+        p_order_id: orderUuid,
+        p_next_status: targetStatus,
+      });
+      if (!rpcErr && rpcData && typeof rpcData === 'object' && (rpcData as any).restored === true) {
+        confirmed = true;
+      } else if (rpcErr && isMissingRpc(rpcErr)) {
+        unavailableOrderRpcs.add('restore_order_safely');
+      } else if (rpcErr) {
+        throw formatSupabaseError('Failed to restore order in Supabase', rpcErr);
+      } else {
+        throw new Error('Supabase did not confirm order restoration.');
+      }
+    }
+
+    if (!confirmed) {
+      const { data: ordRow, error: fetchErr } = await supabase
+        .from('orders')
+        .select('*')
+        .eq('id', orderUuid)
+        .maybeSingle();
+      if (fetchErr || !ordRow) {
+        throw formatSupabaseError('Failed to load order before restoration', fetchErr);
+      }
+      const mapped = mapRowToOrder(ordRow as SupabaseOrderRow).order;
+      const updatedNotes = packOrderNotes(
+        {
+          ...mapped,
+          isArchived: false,
+        },
+        mapped.notes || ''
+      );
+      const { data: updatedRows, error: updErr } = await supabase
+        .from('orders')
+        .update({
+          order_status: targetStatus,
+          notes: updatedNotes,
+        })
+        .eq('id', orderUuid)
+        .select('id');
+      if (updErr) {
+        throw formatSupabaseError('Failed to restore order in Supabase', updErr);
+      }
+      if (!Array.isArray(updatedRows) || updatedRows.length === 0) {
+        throw new Error('Order could not be restored in Supabase (0 rows updated).');
+      }
+      confirmed = true;
+    }
+
+    const nextOrders = this.getAll().map((o) =>
+      o.id === orderUuid || o.id === idOrNumber || o.orderNumber === safety.orderNumber
+        ? { ...o, isArchived: false, status: targetStatus }
+        : o
+    );
+    localStorage.setItem(ORDERS_KEY, JSON.stringify(nextOrders));
+    emitAdminDataUpdated(['orders', 'customers', 'kitchen', 'payments', 'invoices', 'dashboard']);
+
+    return {
+      mode: 'restore',
+      orderId: orderUuid,
+      orderNumber: safety.orderNumber,
+      deleted: false,
+      archived: false,
+    };
+  },
+
+  async deleteOrderSafely(
+    idOrNumber: string,
+    options: { confirmTestCleanup?: boolean } = {}
+  ): Promise<OrderDeleteResult> {
+    const confirmTestCleanup = Boolean(options.confirmTestCleanup);
+    const localMatch = this.getAll().find((o) => o.id === idOrNumber || o.orderNumber === idOrNumber);
+
+    const cleanupLocalCaches = (orderUuid: string, orderNum: string, removeInvoicesToo: boolean) => {
+      const nextOrders = this.getAll().filter(
+        (o) => o.id !== orderUuid && o.id !== idOrNumber && o.orderNumber !== orderNum
+      );
+      localStorage.setItem(ORDERS_KEY, JSON.stringify(nextOrders));
+
+      try {
+        const rawSheets = JSON.parse(localStorage.getItem('annapoorna_kitchen_sheets') || '[]');
+        if (Array.isArray(rawSheets)) {
+          const filteredSheets = rawSheets.filter(
+            (s: any) =>
+              s?.orderId !== orderUuid &&
+              s?.orderId !== idOrNumber &&
+              (!orderNum || s?.orderId !== orderNum)
+          );
+          if (filteredSheets.length !== rawSheets.length) {
+            localStorage.setItem('annapoorna_kitchen_sheets', JSON.stringify(filteredSheets));
+            upsertVerifiedSiteSetting('kanchi_kitchen_sheets', filteredSheets).catch((ksErr) => {
+              console.warn('[orderService] Kitchen sheet site_settings sync warning:', ksErr);
+            });
+          }
+        }
+      } catch (ksErr) {
+        console.warn('[orderService] Kitchen sheet cleanup warning:', ksErr);
+      }
+
+      if (removeInvoicesToo) {
+        try {
+          const allInv = JSON.parse(localStorage.getItem('annapoorna_invoices') || '[]') as Array<{
+            id?: string;
+            orderId?: string;
+            orderNumber?: string;
+          }>;
+          const removedNums = new Set<string>();
+          const kept = allInv.filter((inv) => {
+            const matches =
+              inv.orderId === orderUuid ||
+              inv.orderId === idOrNumber ||
+              (orderNum && (inv.orderId === orderNum || inv.orderNumber === orderNum));
+            if (matches && inv.id) removedNums.add(inv.id);
+            return !matches;
+          });
+          localStorage.setItem('annapoorna_invoices', JSON.stringify(kept));
+          if (removedNums.size > 0) {
+            const snapRaw = JSON.parse(localStorage.getItem('kanchi_invoice_snapshots_v1') || '{}');
+            removedNums.forEach((n) => delete snapRaw[n]);
+            localStorage.setItem('kanchi_invoice_snapshots_v1', JSON.stringify(snapRaw));
+            if (isSupabaseConfigured) {
+              upsertVerifiedSiteSetting('kanchi_invoice_snapshots', snapRaw).catch(() => {});
+            }
+          }
+        } catch {
+          // ignore optional cache cleanup errors
+        }
+      }
+    };
+
+    if (!isSupabaseConfigured) {
+      const targetId = localMatch?.id || idOrNumber;
+      const safety = await this.inspectOrderDeletionSafety(targetId);
+      if (!safety.canHardDelete && !confirmTestCleanup) {
+        throw new Error(
+          `FINANCIAL_RECORDS_EXIST: Order ${safety.orderNumber} has ${safety.paymentCount} payment(s) and ${safety.activeInvoiceCount} active invoice(s). Permanent deletion is blocked unless explicitly confirmed as a test cleanup.`
+        );
+      }
+      if (confirmTestCleanup && safety.orderStatus === 'Completed' && !safety.isTestOrder) {
+        throw new Error(
+          `GENUINE_COMPLETED_ORDER_PROTECTED: Completed order ${safety.orderNumber} cannot be deleted directly. Archive or cancel it to protect accounting records.`
+        );
+      }
+      cleanupLocalCaches(targetId, safety.orderNumber, confirmTestCleanup || safety.draftOrVoidInvoiceCount > 0);
+      emitAdminDataUpdated(['orders', 'customers', 'invoices', 'kitchen', 'payments', 'dashboard']);
+      return {
+        mode: 'hard_delete',
+        orderId: targetId,
+        orderNumber: safety.orderNumber,
+        deleted: true,
+        archived: false,
+      };
+    }
+
+    if (!(await hasAuthenticatedSession())) {
+      throw new Error('Admin authentication required to permanently delete orders from Supabase.');
+    }
+
+    const safety = await this.inspectOrderDeletionSafety(idOrNumber);
+    if (!safety.canHardDelete && !confirmTestCleanup) {
+      throw new Error(
+        `FINANCIAL_RECORDS_EXIST: Order ${safety.orderNumber} has ${safety.paymentCount} payment(s) and ${safety.activeInvoiceCount} active invoice(s). Delete draft/void invoices or cancel/archive this order, or explicitly confirm test-record cleanup.`
+      );
+    }
+    if (confirmTestCleanup && safety.orderStatus === 'Completed' && !safety.isTestOrder) {
+      throw new Error(
+        `GENUINE_COMPLETED_ORDER_PROTECTED: Completed order ${safety.orderNumber} cannot be deleted directly. Archive or cancel it to preserve accounting history.`
+      );
+    }
+
+    const orderUuid = safety.orderId;
+    const isMissingRpc = (err: { code?: string; message?: string; status?: number } | null) => {
+      if (!err) return false;
+      const msg = String(err.message || '').toLowerCase();
+      return (
+        err.code === 'PGRST202' ||
+        err.status === 404 ||
+        msg.includes('could not find the function') ||
+        (msg.includes('function') && msg.includes('does not exist'))
+      );
+    };
+
+    let deletedItemsCount: number | undefined;
+    let deletedInvoicesCount: number | undefined;
+    let deletedPaymentsCount: number | undefined;
+    let deletedConfirmed = false;
+
+    if (!unavailableOrderRpcs.has('delete_order_safely')) {
+      const { data: rpcData, error: rpcErr } = await supabase.rpc('delete_order_safely', {
+        p_order_id: orderUuid,
+        p_confirm_test_cleanup: confirmTestCleanup,
+      });
+      if (!rpcErr && rpcData && typeof rpcData === 'object' && (rpcData as any).deleted === true) {
+        deletedConfirmed = true;
+        deletedItemsCount = Number((rpcData as any).deleted_items_count ?? 0);
+        deletedInvoicesCount = Number((rpcData as any).deleted_invoices_count ?? 0);
+        deletedPaymentsCount = Number((rpcData as any).deleted_payments_count ?? 0);
+      } else if (rpcErr && isMissingRpc(rpcErr)) {
+        unavailableOrderRpcs.add('delete_order_safely');
+      } else if (rpcErr) {
+        throw formatSupabaseError('Failed to permanently delete order in Supabase', rpcErr);
+      } else {
+        throw new Error('Supabase did not confirm permanent deletion of the order.');
+      }
+    }
+
+    if (!deletedConfirmed) {
+      // Verified direct deletion fallback respecting dependency rules
+      if (confirmTestCleanup || safety.draftOrVoidInvoiceCount > 0) {
+        const { error: invErr } = await supabase
+          .from('invoices')
+          .delete()
+          .eq('order_id', orderUuid);
+        if (invErr) {
+          throw formatSupabaseError('Failed to remove related test/draft invoices from Supabase', invErr);
+        }
+      }
+
+      if (confirmTestCleanup && safety.paymentCount > 0) {
+        const { error: payErr } = await supabase
+          .from('payments')
+          .delete()
+          .eq('order_id', orderUuid);
+        if (payErr) {
+          throw formatSupabaseError('Failed to remove related test payments from Supabase', payErr);
+        }
+      }
+
+      const { error: itemsErr } = await supabase
+        .from('order_items')
+        .delete()
+        .eq('order_id', orderUuid);
+      if (itemsErr) {
+        throw formatSupabaseError('Failed to delete order items from Supabase', itemsErr);
+      }
+
+      const { data: deletedRows, error: ordDelErr } = await supabase
+        .from('orders')
+        .delete()
+        .eq('id', orderUuid)
+        .select('id');
+
+      if (ordDelErr) {
+        if (ordDelErr.code === '23503') {
+          throw new Error(
+            `Cannot delete order ${safety.orderNumber} because related financial records still exist in Supabase.`
+          );
+        }
+        throw formatSupabaseError('Failed to delete order from Supabase', ordDelErr);
+      }
+
+      if (!Array.isArray(deletedRows) || deletedRows.length === 0) {
+        throw new Error(
+          'Order could not be deleted in Supabase (0 rows affected). Please verify admin privileges and RLS policies.'
+        );
+      }
+      deletedConfirmed = true;
+    }
+
+    if (deletedConfirmed) {
+      cleanupLocalCaches(
+        orderUuid,
+        safety.orderNumber,
+        confirmTestCleanup || safety.draftOrVoidInvoiceCount > 0 || (deletedInvoicesCount || 0) > 0
+      );
+      emitAdminDataUpdated(['orders', 'customers', 'invoices', 'kitchen', 'payments', 'dashboard']);
+    }
+
+    return {
+      mode: 'hard_delete',
+      orderId: orderUuid,
+      orderNumber: safety.orderNumber,
+      deleted: true,
+      archived: false,
+      deletedItemsCount,
+      deletedInvoicesCount,
+      deletedPaymentsCount,
+    };
+  },
+
+  async archiveCancelledOrderSafely(idOrNumber: string, reason?: string): Promise<OrderDeleteResult> {
+    await this.cancelOrderSafely(idOrNumber, reason, false);
+    const archivedRes = await this.archiveOrderSafely(idOrNumber, reason);
+    return {
+      ...archivedRes,
+      mode: 'cancel_archive',
+    };
+  },
+
+  async delete(id: string): Promise<OrderDeleteResult> {
+    return this.deleteOrderSafely(id);
   },
 
   /**

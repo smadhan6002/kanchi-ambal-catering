@@ -14,6 +14,7 @@ import { orderService, getOrderTotalPaid, getOrderBalanceDue, getOrderPaymentSta
 import { getPaymentStatusLabel, PAYMENT_STATUS_BADGE_CLASSES } from '../../utils/paymentCalculations';
 import { customerService } from '../../services/customerService';
 import { useLanguage } from '../../context/LanguageContext';
+import { subscribeAdminDataUpdated } from '../../utils/adminSync';
 import type { Order } from '../../types/admin';
 
 interface StatCardProps {
@@ -48,29 +49,38 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onNavigate }) =>
   const [customerCount, setCustomerCount] = useState(0);
 
   useEffect(() => {
-    setOrders(orderService.getAll());
-    setCustomerCount(customerService.getAll().length);
+    const refresh = () => {
+      setOrders(orderService.getAll());
+      setCustomerCount(customerService.getAll().filter((c) => !c.isArchived).length);
 
-    Promise.all([
-      orderService.syncFromSupabase(),
-      customerService.syncFromSupabase(),
-    ]).then(([syncedOrders, syncedCustomers]) => {
-      if (syncedOrders) setOrders(syncedOrders);
-      if (syncedCustomers) setCustomerCount(syncedCustomers.length);
-    }).catch(() => {});
+      Promise.all([
+        orderService.syncFromSupabase(),
+        customerService.syncFromSupabase(),
+      ]).then(([syncedOrders, syncedCustomers]) => {
+        if (syncedOrders) setOrders(syncedOrders);
+        if (syncedCustomers) {
+          setCustomerCount(syncedCustomers.filter((c) => !c.isArchived).length);
+        }
+      }).catch(() => {});
+    };
+    refresh();
+    return subscribeAdminDataUpdated(['dashboard', 'orders', 'customers', 'payments', 'invoices'], refresh);
   }, []);
 
-  const totalOrders = orders.length;
-  const pending = orders.filter((o) => o.status === 'Pending').length;
-  const confirmed = orders.filter(
+  const nonArchivedOrders = orders.filter((o) => !o.isArchived);
+  const totalOrders = nonArchivedOrders.length;
+  const pending = nonArchivedOrders.filter((o) => o.status === 'Pending').length;
+  const confirmed = nonArchivedOrders.filter(
     (o) => o.status === 'Confirmed' || o.status === 'In Preparation' || o.status === 'Ready'
   ).length;
-  const completed = orders.filter((o) => o.status === 'Completed').length;
+  const completed = nonArchivedOrders.filter((o) => o.status === 'Completed').length;
   const cancelled = orders.filter((o) => o.status === 'Cancelled').length;
   const totalCollected = orders.reduce((s, o) => s + getOrderTotalPaid(o), 0);
-  const totalBalancePending = orders.reduce((s, o) => s + getOrderBalanceDue(o), 0);
+  const totalBalancePending = orders
+    .filter((o) => o.status !== 'Cancelled')
+    .reduce((s, o) => s + getOrderBalanceDue(o), 0);
 
-  const recentOrders = [...orders]
+  const recentOrders = [...nonArchivedOrders]
     .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
     .slice(0, 5);
 

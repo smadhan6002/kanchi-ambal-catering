@@ -114,3 +114,72 @@ SELECT
   (SELECT COALESCE(SUM(total_amount), 0) FROM public.orders WHERE COALESCE(order_status, 'Pending') <> 'Cancelled') AS total_sales_value,
   (SELECT COALESCE(SUM(p.amount), 0) FROM public.payments p JOIN public.orders o ON o.id = p.order_id WHERE COALESCE(o.order_status, 'Pending') <> 'Cancelled' AND p.amount > 0) AS total_payments_collected,
   (SELECT COALESCE(SUM(amount), 0) FROM public.business_expenses) AS total_recorded_business_expenses;
+
+-- 9. VERIFY AUTHORIZED ADMIN USERS, EXTENDED LIFECYCLE COLUMNS, UNLINKED ORDERS & REQUIRED RPCS
+SELECT a.id, a.name, u.email, a.created_at
+FROM public.admin_users a
+LEFT JOIN auth.users u ON u.id = a.id
+ORDER BY a.created_at ASC;
+
+SELECT
+  table_name,
+  column_name,
+  data_type
+FROM information_schema.columns
+WHERE table_schema = 'public'
+  AND (
+    (table_name = 'customers' AND column_name IN ('customer_code', 'preferred_language', 'marketing_consent', 'is_archived'))
+    OR (table_name = 'orders' AND column_name IN ('catering_location', 'event_address', 'event_type', 'is_archived', 'cancelled_at', 'is_test_order'))
+    OR (table_name = 'invoices' AND column_name IN ('status', 'is_archived', 'is_test_invoice', 'revision_number'))
+  )
+ORDER BY table_name, column_name;
+
+SELECT
+  p.proname AS rpc_name
+FROM pg_proc p
+JOIN pg_namespace n ON n.oid = p.pronamespace
+WHERE n.nspname = 'public'
+  AND p.proname IN (
+    'is_admin',
+    'normalize_indian_mobile',
+    'recalculate_order_payment_summary',
+    'record_order_payment',
+    'update_order_payment',
+    'delete_order_payment',
+    'resolve_or_create_customer',
+    'create_manual_order',
+    'submit_order',
+    'submit_customer_enquiry',
+    'inspect_order_deletion_safety',
+    'cancel_order_safely',
+    'archive_order_safely',
+    'restore_order_safely',
+    'delete_order_safely',
+    'archive_invoice_safely',
+    'restore_invoice_safely',
+    'void_invoice_safely',
+    'delete_invoice_safely',
+    'inspect_customer_dependencies',
+    'archive_customer_safely',
+    'restore_customer_safely',
+    'delete_customer_safely'
+  )
+ORDER BY p.proname;
+
+SELECT COUNT(*) AS unlinked_orders_count
+FROM public.orders
+WHERE customer_id IS NULL;
+
+SELECT
+  c.relname AS table_name,
+  con.conname AS fk_name,
+  conf.relname AS references_table,
+  con.confdeltype AS delete_rule -- a = NO ACTION, r = RESTRICT, n = SET NULL, c = CASCADE
+FROM pg_constraint con
+JOIN pg_class c ON c.oid = con.conrelid
+JOIN pg_namespace n ON n.oid = c.relnamespace
+LEFT JOIN pg_class conf ON conf.oid = con.confrelid
+WHERE con.contype = 'f'
+  AND n.nspname = 'public'
+  AND c.relname IN ('orders', 'order_items', 'payments', 'invoices')
+ORDER BY c.relname, con.conname;

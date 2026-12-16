@@ -14,10 +14,11 @@
  * and automatically merges onto DB rows — preventing HTTP 400 schema errors and HTTP 409 duplicate
  * invoice number conflicts under double-click or multi-admin concurrency.
  */
-import type { Invoice, Order } from '../types/admin';
+import type { Invoice, InvoiceStatus, Order } from '../types/admin';
 import { supabase, isSupabaseConfigured, hasAuthenticatedSession } from '../lib/supabase';
 import { orderService } from './orderService';
 import { fetchVerifiedSiteSetting, upsertVerifiedSiteSetting } from './settingsService';
+import { emitAdminDataUpdated } from '../utils/adminSync';
 import {
   calculateOrderPaymentSummary,
   normalizePaymentStatus,
@@ -28,6 +29,18 @@ const INVOICES_KEY = 'annapoorna_invoices';
 const INV_COUNTER_KEY = 'annapoorna_invoice_counter';
 const INV_SNAPSHOTS_KEY = 'kanchi_invoice_snapshots_v1';
 const SITE_SETTING_SNAPSHOTS_KEY = 'kanchi_invoice_snapshots';
+const unavailableInvoiceRpcs = new Set<string>();
+
+function isMissingInvoiceRpc(err: { code?: string; message?: string; status?: number } | null): boolean {
+  if (!err) return false;
+  const msg = String(err.message || '').toLowerCase();
+  return (
+    err.code === 'PGRST202' ||
+    err.status === 404 ||
+    msg.includes('could not find the function') ||
+    (msg.includes('function') && msg.includes('does not exist'))
+  );
+}
 
 const invoiceLocks = new Map<string, Promise<unknown>>();
 
@@ -60,6 +73,12 @@ type StoredSnapshot = Pick<
   Invoice,
   | 'orderNumber'
   | 'revisionNumber'
+  | 'status'
+  | 'isArchived'
+  | 'isTestInvoice'
+  | 'archivedAt'
+  | 'voidedAt'
+  | 'voidReason'
   | 'totalAmount'
   | 'paidAmount'
   | 'balanceAmount'
@@ -165,6 +184,18 @@ function mapRowToInvoice(
     orderId: String(row.order_id),
     orderNumber: (row.order_number ? String(row.order_number) : undefined) || snap?.orderNumber,
     revisionNumber: revFromRow || snap?.revisionNumber || parsedRev,
+    status: ((row.status || snap?.status || (row.is_archived || snap?.isArchived ? 'Archived' : 'Active')) as InvoiceStatus),
+    isArchived:
+      row.is_archived !== null && row.is_archived !== undefined
+        ? Boolean(row.is_archived)
+        : Boolean(snap?.isArchived),
+    isTestInvoice:
+      row.is_test_invoice !== null && row.is_test_invoice !== undefined
+        ? Boolean(row.is_test_invoice)
+        : Boolean(snap?.isTestInvoice),
+    archivedAt: row.archived_at ? String(row.archived_at) : snap?.archivedAt,
+    voidedAt: row.voided_at ? String(row.voided_at) : snap?.voidedAt,
+    voidReason: row.void_reason ? String(row.void_reason) : snap?.voidReason,
     totalAmount:
       row.total_amount !== null && row.total_amount !== undefined
         ? roundCurrency(row.total_amount)
@@ -477,6 +508,310 @@ export const invoiceService = {
       return { order: fallback, summary: calculateOrderPaymentSummary(fallback.totalAmount, fallback.payments) };
     });
     return this.issueOrGetLatestInvoice(order);
+  },
+
+  async _findInvoiceRecord(idOrNumber: string): Promise<Invoice> {
+    let localMatch = this.getAll().find((i) => i.id === idOrNumber || i.dbId === idOrNumber);
+    if (localMatch) return localMatch;
+    if (isSupabaseConfigured) {
+      const synced = await this.syncFromSupabase();
+      localMatch = synced.find((i) => i.id === idOrNumber || i.dbId === idOrNumber);
+      if (localMatch) return localMatch;
+    }
+    throw new Error(`Invoice "${idOrNumber}" was not found.`);
+  },
+
+  async archiveInvoiceSafely(idOrNumber: string): Promise<Invoice> {
+    const inv = await this._findInvoiceRecord(idOrNumber);
+    const nowIso = new Date().toISOString();
+    const nextStatus: InvoiceStatus = inv.status === 'Voided' ? 'Voided' : 'Archived';
+
+    if (isSupabaseConfigured) {
+      if (!(await hasAuthenticatedSession())) {
+        throw new Error('Admin authentication required to archive invoices.');
+      }
+      let rpcHandled = false;
+      if (inv.dbId && !unavailableInvoiceRpcs.has('archive_invoice_safely')) {
+        const { data, error } = await supabase.rpc('archive_invoice_safely', {
+          p_invoice_id: inv.dbId,
+        });
+        if (!error && (data as any)?.archived) {
+          rpcHandled = true;
+        } else if (error && isMissingInvoiceRpc(error)) {
+          unavailableInvoiceRpcs.add('archive_invoice_safely');
+        } else if (error) {
+          throw new Error(`Failed to archive invoice in Supabase: ${error.message}`);
+        }
+      }
+      if (!rpcHandled) {
+        const snapMap = await fetchRemoteSnapshotMap();
+        const prev = snapMap[inv.id] || {};
+        snapMap[inv.id] = {
+          ...prev,
+          status: nextStatus,
+          isArchived: true,
+          archivedAt: nowIso,
+        };
+        saveLocalSnapshotMap(snapMap);
+        const { error: setErr } = await upsertVerifiedSiteSetting(SITE_SETTING_SNAPSHOTS_KEY, snapMap);
+        if (setErr) {
+          throw new Error(`Failed to persist archived invoice state: ${setErr.message}`);
+        }
+      }
+    }
+
+    const updated: Invoice = {
+      ...inv,
+      status: nextStatus,
+      isArchived: true,
+      archivedAt: inv.archivedAt || nowIso,
+    };
+    await persistSnapshotEntry(inv.id, {
+      orderNumber: updated.orderNumber,
+      revisionNumber: updated.revisionNumber,
+      status: updated.status,
+      isArchived: true,
+      isTestInvoice: updated.isTestInvoice,
+      archivedAt: updated.archivedAt,
+      voidedAt: updated.voidedAt,
+      voidReason: updated.voidReason,
+      totalAmount: updated.totalAmount,
+      paidAmount: updated.paidAmount,
+      balanceAmount: updated.balanceAmount,
+      paymentStatus: updated.paymentStatus,
+      paymentSnapshot: updated.paymentSnapshot,
+      generatedAt: updated.generatedAt,
+    });
+    const list = this.getAll().map((i) => (i.id === inv.id ? updated : i));
+    localStorage.setItem(INVOICES_KEY, JSON.stringify(list));
+    emitAdminDataUpdated(['invoices', 'orders', 'dashboard']);
+    return updated;
+  },
+
+  async restoreInvoiceSafely(idOrNumber: string): Promise<Invoice> {
+    const inv = await this._findInvoiceRecord(idOrNumber);
+    const nextStatus: InvoiceStatus = inv.status === 'Voided' ? 'Voided' : 'Active';
+
+    if (isSupabaseConfigured) {
+      if (!(await hasAuthenticatedSession())) {
+        throw new Error('Admin authentication required to restore invoices.');
+      }
+      let rpcHandled = false;
+      if (inv.dbId && !unavailableInvoiceRpcs.has('restore_invoice_safely')) {
+        const { data, error } = await supabase.rpc('restore_invoice_safely', {
+          p_invoice_id: inv.dbId,
+        });
+        if (!error && (data as any)?.restored) {
+          rpcHandled = true;
+        } else if (error && isMissingInvoiceRpc(error)) {
+          unavailableInvoiceRpcs.add('restore_invoice_safely');
+        } else if (error) {
+          throw new Error(`Failed to restore invoice in Supabase: ${error.message}`);
+        }
+      }
+      if (!rpcHandled) {
+        const snapMap = await fetchRemoteSnapshotMap();
+        const prev = snapMap[inv.id] || {};
+        snapMap[inv.id] = {
+          ...prev,
+          status: nextStatus,
+          isArchived: false,
+        };
+        saveLocalSnapshotMap(snapMap);
+        const { error: setErr } = await upsertVerifiedSiteSetting(SITE_SETTING_SNAPSHOTS_KEY, snapMap);
+        if (setErr) {
+          throw new Error(`Failed to persist restored invoice state: ${setErr.message}`);
+        }
+      }
+    }
+
+    const updated: Invoice = {
+      ...inv,
+      status: nextStatus,
+      isArchived: false,
+    };
+    await persistSnapshotEntry(inv.id, {
+      orderNumber: updated.orderNumber,
+      revisionNumber: updated.revisionNumber,
+      status: updated.status,
+      isArchived: false,
+      isTestInvoice: updated.isTestInvoice,
+      archivedAt: undefined,
+      voidedAt: updated.voidedAt,
+      voidReason: updated.voidReason,
+      totalAmount: updated.totalAmount,
+      paidAmount: updated.paidAmount,
+      balanceAmount: updated.balanceAmount,
+      paymentStatus: updated.paymentStatus,
+      paymentSnapshot: updated.paymentSnapshot,
+      generatedAt: updated.generatedAt,
+    });
+    const list = this.getAll().map((i) => (i.id === inv.id ? updated : i));
+    localStorage.setItem(INVOICES_KEY, JSON.stringify(list));
+    emitAdminDataUpdated(['invoices', 'orders', 'dashboard']);
+    return updated;
+  },
+
+  async voidInvoiceSafely(idOrNumber: string, reason?: string): Promise<Invoice> {
+    const inv = await this._findInvoiceRecord(idOrNumber);
+    const cleanReason = reason?.trim() || undefined;
+    const nowIso = new Date().toISOString();
+
+    if (isSupabaseConfigured) {
+      if (!(await hasAuthenticatedSession())) {
+        throw new Error('Admin authentication required to void invoices.');
+      }
+      let rpcHandled = false;
+      if (inv.dbId && !unavailableInvoiceRpcs.has('void_invoice_safely')) {
+        const { data, error } = await supabase.rpc('void_invoice_safely', {
+          p_invoice_id: inv.dbId,
+          p_reason: cleanReason || null,
+        });
+        if (!error && (data as any)?.voided) {
+          rpcHandled = true;
+        } else if (error && isMissingInvoiceRpc(error)) {
+          unavailableInvoiceRpcs.add('void_invoice_safely');
+        } else if (error) {
+          throw new Error(`Failed to void invoice in Supabase: ${error.message}`);
+        }
+      }
+      if (!rpcHandled) {
+        const snapMap = await fetchRemoteSnapshotMap();
+        const prev = snapMap[inv.id] || {};
+        snapMap[inv.id] = {
+          ...prev,
+          status: 'Voided',
+          voidedAt: nowIso,
+          voidReason: cleanReason || prev.voidReason,
+        };
+        saveLocalSnapshotMap(snapMap);
+        const { error: setErr } = await upsertVerifiedSiteSetting(SITE_SETTING_SNAPSHOTS_KEY, snapMap);
+        if (setErr) {
+          throw new Error(`Failed to save voided invoice state: ${setErr.message}`);
+        }
+      }
+    }
+
+    const updated: Invoice = {
+      ...inv,
+      status: 'Voided',
+      voidedAt: inv.voidedAt || nowIso,
+      voidReason: cleanReason || inv.voidReason,
+    };
+    await persistSnapshotEntry(inv.id, {
+      orderNumber: updated.orderNumber,
+      revisionNumber: updated.revisionNumber,
+      status: 'Voided',
+      isArchived: updated.isArchived,
+      isTestInvoice: updated.isTestInvoice,
+      archivedAt: updated.archivedAt,
+      voidedAt: updated.voidedAt,
+      voidReason: updated.voidReason,
+      totalAmount: updated.totalAmount,
+      paidAmount: updated.paidAmount,
+      balanceAmount: updated.balanceAmount,
+      paymentStatus: updated.paymentStatus,
+      paymentSnapshot: updated.paymentSnapshot,
+      generatedAt: updated.generatedAt,
+    });
+    const list = this.getAll().map((i) => (i.id === inv.id ? updated : i));
+    localStorage.setItem(INVOICES_KEY, JSON.stringify(list));
+    emitAdminDataUpdated(['invoices', 'orders', 'dashboard', 'payments']);
+    return updated;
+  },
+
+  async deleteInvoiceSafely(
+    idOrNumber: string,
+    options: { confirmTestCleanup?: boolean } = {}
+  ): Promise<{ deleted: true; invoiceNumber: string; orderId: string }> {
+    const confirmTestCleanup = Boolean(options.confirmTestCleanup);
+    const inv = await this._findInvoiceRecord(idOrNumber);
+    const linkedOrder = orderService.getById(inv.orderId) || (inv.orderNumber ? orderService.getById(inv.orderNumber) : undefined);
+
+    const isDraftOrVoid = ['Draft', 'Voided', 'Cancelled'].includes(inv.status || 'Active');
+    const isEligibleClean = isDraftOrVoid || Boolean(inv.isTestInvoice);
+    const orderPaidAmt = linkedOrder
+      ? calculateOrderPaymentSummary(linkedOrder.totalAmount, linkedOrder.payments).totalPaid
+      : roundCurrency(inv.paidAmount || 0);
+    const canDeleteAsTest =
+      confirmTestCleanup &&
+      (orderPaidAmt === 0 || !linkedOrder || linkedOrder.status === 'Pending' || linkedOrder.status === 'Cancelled' || Boolean(linkedOrder.isTestOrder));
+
+    if (!isEligibleClean && !canDeleteAsTest) {
+      throw new Error(
+        `ISSUED_INVOICE_PROTECTED: Invoice ${inv.id} is an active issued invoice (${inv.status || 'Active'}). Void or Archive it instead of deleting, or explicitly confirm test-invoice cleanup.`
+      );
+    }
+
+    if (isSupabaseConfigured) {
+      if (!(await hasAuthenticatedSession())) {
+        throw new Error('Admin authentication required to delete invoices from Supabase.');
+      }
+      if (inv.dbId) {
+        let deletedConfirmed = false;
+        if (!unavailableInvoiceRpcs.has('delete_invoice_safely')) {
+          const { data, error } = await supabase.rpc('delete_invoice_safely', {
+            p_invoice_id: inv.dbId,
+            p_confirm_test_cleanup: confirmTestCleanup,
+          });
+          if (!error && (data as any)?.deleted) {
+            deletedConfirmed = true;
+          } else if (error && isMissingInvoiceRpc(error)) {
+            unavailableInvoiceRpcs.add('delete_invoice_safely');
+          } else if (error) {
+            throw new Error(`Failed to delete invoice in Supabase: ${error.message}`);
+          }
+        }
+
+        if (!deletedConfirmed) {
+          const { data: deletedRows, error: delErr } = await supabase
+            .from('invoices')
+            .delete()
+            .eq('id', inv.dbId)
+            .select('id');
+          if (delErr) {
+            throw new Error(`Failed to delete invoice from Supabase: ${delErr.message}`);
+          }
+          if (!Array.isArray(deletedRows) || deletedRows.length === 0) {
+            throw new Error('Invoice could not be deleted in Supabase (0 rows affected). Verify admin permissions.');
+          }
+        }
+      }
+
+      const snapMap = await fetchRemoteSnapshotMap();
+      if (snapMap[inv.id]) {
+        delete snapMap[inv.id];
+        saveLocalSnapshotMap(snapMap);
+        await upsertVerifiedSiteSetting(SITE_SETTING_SNAPSHOTS_KEY, snapMap).catch(() => {});
+      }
+    } else {
+      const snapMap = getLocalSnapshotMap();
+      if (snapMap[inv.id]) {
+        delete snapMap[inv.id];
+        saveLocalSnapshotMap(snapMap);
+      }
+    }
+
+    const remainingInvoices = this.getAll().filter((i) => i.id !== inv.id && i.dbId !== inv.dbId);
+    localStorage.setItem(INVOICES_KEY, JSON.stringify(remainingInvoices));
+
+    // If order has zero remaining invoices locally, clear stale cached invoiceGenerated flag cleanly
+    const stillHasInv = remainingInvoices.some(
+      (i) => i.orderId === inv.orderId || (inv.orderNumber && i.orderNumber === inv.orderNumber)
+    );
+    if (!stillHasInv && linkedOrder) {
+      const cachedOrders = orderService.getAll().map((o) =>
+        o.id === linkedOrder.id ? { ...o, invoiceGenerated: false } : o
+      );
+      localStorage.setItem('annapoorna_orders', JSON.stringify(cachedOrders));
+    }
+
+    emitAdminDataUpdated(['invoices', 'orders', 'dashboard', 'customers']);
+    return {
+      deleted: true,
+      invoiceNumber: inv.id,
+      orderId: inv.orderId,
+    };
   },
 };
 
